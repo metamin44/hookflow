@@ -1,0 +1,2835 @@
+openapi: 3.1.0
+info:
+  title: HookFlow API
+  version: "1.0.0"
+  summary: Transactional-outbox webhook ingestion, management, history, retry, and observability API
+  description: |
+    HookFlow is a transactional-outbox webhook delivery system.
+
+    ## Authentication and Scopes
+    All `/v1/` routes require an organization-scoped API key sent via
+    `Authorization: Bearer <token>` (43-character unpadded base64url). Missing,
+    malformed, unknown, revoked, or expired keys uniformly return `401`
+    (`code: "invalid_api_key"`) with `WWW-Authenticate: Bearer`. All
+    authenticated `/v1/` responses include `Cache-Control: no-store`.
+
+    Supported scopes:
+    - `events:write` — Ingest events (`POST /v1/events`); default when no recognized scope is granted.
+    - `endpoints:read` — Read endpoints and endpoint subscriptions (implied by `endpoints:write`).
+    - `endpoints:write` — Create, update, soft-delete endpoints and manage endpoint subscriptions (implies `endpoints:read`; does **not** imply `endpoints:secrets:rotate`).
+    - `endpoints:secrets:rotate` — Rotate endpoint signing secrets (independent).
+    - `billing:read` — Read organization subscription periods (implied by `billing:write`).
+    - `billing:write` — Create, replace, or cancel organization subscription periods (implies `billing:read`).
+    - `deliveries:read` — Read events, deliveries, and delivery attempts (independent).
+    - `deliveries:retry` — Manually create a new delivery generation from a terminal failed delivery (independent; does **not** imply `deliveries:read`).
+    - `operations:read` — Read derived operational overview and endpoint health aggregates (independent).
+
+    Cross-tenant resource access and invalid UUID path parameters uniformly
+    return `404` (`code: "not_found"`).
+
+    ## Error Format
+    All `/v1/` errors use RFC 9457 Problem Details (`application/problem+json`)
+    with `type: "about:blank"`, `title`, `status`, `detail`, `code`, and
+    optional `field`. Unauthenticated `/health/*` routes return plain JSON
+    (`application/json; charset=utf-8`).
+
+    ## Body Size Limit Asymmetry
+    - `POST /v1/events` enforces a fixed 1 MiB (`1048576` bytes) cap and
+      returns **`400 Bad Request`** (`code: "payload_too_large"`) with
+      `Connection: close`.
+    - Management JSON write routes (`POST`/`PATCH` endpoints, `POST` endpoint
+      subscriptions, `PUT` organization subscription) enforce a 1 MiB cap and
+      return **`413 Payload Too Large`** (`code: "payload_too_large"`).
+
+    ## Optimistic Concurrency (`ETag` / `If-Match`)
+    Endpoint and organization-subscription resources emit Contract A strong
+    ETags (`"hf1-..."`). `PATCH` on endpoints, `POST .../secret/rotate`, and
+    `PUT .../subscription` when an open subscription exists require `If-Match`
+    (`428 precondition_required` if absent, `400 invalid_if_match` if malformed,
+    `412 precondition_failed` with the current `ETag` header if stale or weak).
+    When no open organization subscription exists, `PUT .../subscription` must
+    omit `If-Match` (sending `If-Match` returns `412 precondition_failed`).
+
+    ## Destination Security Policy (OD-4)
+    Endpoint URLs must use `https://` on port `443`, without userinfo,
+    fragments, IPv6 zone identifiers, whitespace, or control bytes, and must
+    not target loopback, private, link-local, or otherwise prohibited IP ranges.
+    This policy is enforced at create/PATCH preflight and authoritatively on
+    every worker delivery attempt; it cannot be disabled via configuration.
+  contact:
+    name: HookFlow Maintainers
+    url: https://github.com/metamin44/hookflow
+
+servers:
+  - url: http://127.0.0.1:8080
+    description: Local development API server (default HOOKFLOW_API_ADDR=:8080)
+
+tags:
+  - name: Deliveries
+    description: Delivery history, attempt logs, and manual delivery retries.
+  - name: Endpoint Subscriptions
+    description: Exact-match event-type routing rules attached to endpoints.
+  - name: Endpoints
+    description: Organization webhook destination management and secret rotation.
+  - name: Events
+    description: Authenticated event ingestion and event history inspection.
+  - name: Health
+    description: Unauthenticated liveness and database readiness probes.
+  - name: Operations
+    description: Read-only derived operational aggregates and endpoint health indicators.
+  - name: Organization Subscriptions
+    description: Organization subscription lifecycle and append-only period history.
+  - name: Webhooks
+    description: Outbound signed HTTP webhook deliveries sent by the HookFlow Worker.
+
+paths:
+  /health/live:
+    get:
+      operationId: getHealthLive
+      summary: Process liveness probe
+      description: |
+        Reports whether the HookFlow API HTTP listener process is running and
+        able to serve HTTP requests. This endpoint is unauthenticated, sets
+        `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`, and
+        does not query PostgreSQL or RabbitMQ.
+      tags:
+        - Health
+      security: []
+      responses:
+        "200":
+          description: Process is alive.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+            X-Content-Type-Options:
+              $ref: "#/components/headers/XContentTypeOptions"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthLiveResponse"
+        "405":
+          $ref: "#/components/responses/HealthMethodNotAllowed"
+
+  /health/ready:
+    get:
+      operationId: getHealthReady
+      summary: Database readiness probe
+      description: |
+        Verifies API readiness by executing a bounded 2-second PostgreSQL
+        connectivity ping against the configured connection pool. This endpoint
+        is unauthenticated, sets `Cache-Control: no-store` and
+        `X-Content-Type-Options: nosniff`, and returns `503` when PostgreSQL is
+        unreachable.
+      tags:
+        - Health
+      security: []
+      responses:
+        "200":
+          description: Database connectivity is ready.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+            X-Content-Type-Options:
+              $ref: "#/components/headers/XContentTypeOptions"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthReadyResponse"
+        "405":
+          $ref: "#/components/responses/HealthMethodNotAllowed"
+        "503":
+          description: Database readiness check failed.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+            X-Content-Type-Options:
+              $ref: "#/components/headers/XContentTypeOptions"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthUnavailableResponse"
+
+  /v1/events:
+    post:
+      operationId: ingestEvent
+      summary: Ingest an event for asynchronous webhook delivery
+      description: |
+        Accepts a single I-JSON object (`event_type` + object `payload`),
+        computes its SHA-256 fingerprint over the RFC 8785 (JCS) canonical
+        representation, claims or replays the 72-hour `Idempotency-Key`, and
+        atomically persists the event (90-day delivery window), matched
+        immutable delivery snapshots, and initial outbox rows.
+
+        **Required scope:** `events:write`.
+
+        Matching zero active subscribed endpoints (`destination_count: 0`) is a
+        valid `202 Accepted` outcome. Request bodies exceeding 1 MiB return
+        `400` (`code: "payload_too_large"`) with `Connection: close`.
+      tags:
+        - Events
+      security:
+        - BearerAuth: []
+      x-required-scopes:
+        - events:write
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKeyHeader"
+      requestBody:
+        required: true
+        description: |
+          I-JSON envelope containing exact top-level keys `event_type` and
+          `payload`. Rejects unknown fields, duplicate JSON member names,
+          integers outside `±(2^53-1)`, and non-finite IEEE 754 numbers.
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/IngestEventRequest"
+      responses:
+        "202":
+          description: Event accepted (or replayed identically within the 72-hour idempotency window).
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+            HookFlow-Idempotent-Replay:
+              $ref: "#/components/headers/IdempotentReplay"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IngestEventResponse"
+        "400":
+          description: |
+            Malformed request, missing/invalid `Idempotency-Key`, body over
+            1 MiB (`payload_too_large`, accompanied by `Connection: close`),
+            invalid `event_type`, unknown field, duplicate JSON key, unsafe
+            integer, or non-finite number.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Insufficient scope (`insufficient_scope`) or inactive organization (`organization_suspended`, `organization_archived`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "409":
+          description: The `Idempotency-Key` was already used with a different canonical request body (`idempotency_key_conflict`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+    get:
+      operationId: listEvents
+      summary: List ingested events
+      description: |
+        Returns one newest-first (`received_at DESC, id DESC`) page of events
+        belonging to the authenticated API key's organization. Event summaries
+        never include `payload`.
+
+        **Required scope:** `deliveries:read` (independent; not implied by any
+        other scope).
+
+        Unknown or repeated query parameters are rejected. Continuation cursors
+        are HMAC-bound to the caller's bearer token, route, organization, and
+        exact filter set.
+      tags:
+        - Events
+      security:
+        - BearerAuth: []
+      x-required-scopes:
+        - deliveries:read
+      parameters:
+        - name: type
+          in: query
+          description: Exact event type filter (1–160 lowercase characters `[a-z0-9_.-]`).
+          schema:
+            $ref: "#/components/schemas/EventType"
+        - name: endpoint_id
+          in: query
+          description: Filter to events that have at least one delivery targeting this canonical lowercase endpoint UUID.
+          schema:
+            $ref: "#/components/schemas/CanonicalUUID"
+        - name: received_from
+          in: query
+          description: Inclusive lower bound on `received_at` (RFC 3339 timestamp). Must be earlier than `received_to` when both are supplied.
+          schema:
+            type: string
+            format: date-time
+        - name: received_to
+          in: query
+          description: Exclusive upper bound on `received_at` (RFC 3339 timestamp).
+          schema:
+            type: string
+            format: date-time
+        - $ref: "#/components/parameters/CursorQuery"
+        - $ref: "#/components/parameters/PageSizeQuery"
+      responses:
+        "200":
+          description: One page of event summaries.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EventListResponse"
+        "400":
+          description: Invalid or unknown filter, invalid time window, invalid page size, or invalid/mismatched cursor.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/ForbiddenScope"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/events/{event_id}:
+    get:
+      operationId: getEvent
+      summary: Get event details, stored payload, and delivery summaries
+      description: |
+        Returns one organization-scoped event including its stored JSON payload
+        and up to 100 newest-first inline delivery summaries (with
+        `deliveries_truncated: true` when more exist).
+
+        **Required scope:** `deliveries:read`.
+      tags:
+        - Events
+      security:
+        - BearerAuth: []
+      x-required-scopes:
+        - deliveries:read
+      parameters:
+        - $ref: "#/components/parameters/EventIDPath"
+      responses:
+        "200":
+          description: Event detail with payload and bounded delivery summaries.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EventDetail"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/ForbiddenScope"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/deliveries:
+    get:
+      operationId: listDeliveries
+      summary: List webhook deliveries
+      description: |
+        Returns one newest-first (`created_at DESC, id DESC`) keyset-paginated
+        page of webhook delivery summaries belonging to the authenticated API
+        key's organization, with optional filters on endpoint, stored delivery
+        state, and creation time window.
+
+        **Required scope:** `deliveries:read` (independent; not implied by any
+        other scope).
+      tags:
+        - Deliveries
+      security:
+        - BearerAuth: []
+      x-required-scopes:
+        - deliveries:read
+      parameters:
+        - name: endpoint_id
+          in: query
+          description: Filter deliveries targeting this canonical lowercase endpoint UUID.
+          schema:
+            $ref: "#/components/schemas/CanonicalUUID"
+        - name: state
+          in: query
+          description: Filter by stored delivery state.
+          schema:
+            $ref: "#/components/schemas/DeliveryState"
+        - name: created_from
+          in: query
+          description: Inclusive lower bound on `created_at` (RFC 3339 timestamp). Must be earlier than `created_to` when both are supplied.
+          schema:
+            type: string
+            format: date-time
+        - name: created_to
+          in: query
+          description: Exclusive upper bound on `created_at` (RFC 3339 timestamp).
+          schema:
+            type: string
+            format: date-time
+        - $ref: "#/components/parameters/CursorQuery"
+        - $ref: "#/components/parameters/PageSizeQuery"
+      responses:
+        "200":
+          description: One page of delivery summaries.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeliveryListResponse"
+        "400":
+          description: Invalid or unknown filter, invalid state, invalid time window, invalid page size, or invalid cursor.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/ForbiddenScope"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/deliveries/{delivery_id}:
+    get:
+      operationId: getDelivery
+      summary: Get delivery details
+      description: |
+        Returns one organization-scoped webhook delivery summary enriched with
+        its owning event type, update timestamp, generation linkage, lease
+        progress status, and bounded sanitized diagnostics.
+
+        **Required scope:** `deliveries:read` (independent; not implied by any
+        other scope).
+      tags:
+        - Deliveries
+      security:
+        - BearerAuth: []
+      x-required-scopes:
+        - deliveries:read
+      parameters:
+        - $ref: "#/components/parameters/DeliveryIDPath"
+      responses:
+        "200":
+          description: Delivery detail.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeliveryDetail"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/ForbiddenScope"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/deliveries/{delivery_id}/attempts:
+    get:
+      operationId: listDeliveryAttempts
+      summary: List completed HTTP attempts for a delivery
+      description: |
+        Returns one oldest-first (`attempt_number ASC`) page of completed HTTP
+        execution attempts. Receiver response headers and response-body
+        snippets are never exposed.
+
+        **Required scope:** `deliveries:read`.
+      tags:
+        - Deliveries
+      security:
+        - BearerAuth: []
+      x-required-scopes:
+        - deliveries:read
+      parameters:
+        - $ref: "#/components/parameters/DeliveryIDPath"
+        - $ref: "#/components/parameters/CursorQuery"
+        - $ref: "#/components/parameters/PageSizeQuery"
+      responses:
+        "200":
+          description: One page of delivery attempts.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AttemptListResponse"
+        "400":
+          description: Invalid or unknown filter, invalid page size, or invalid cursor.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/ForbiddenScope"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/deliveries/{delivery_id}/retry:
+    post:
+      operationId: retryDelivery
+      summary: Manually create a new delivery generation from a failed delivery
+      description: |
+        Creates a new `pending` delivery generation (`generation = max + 1`,
+        `parent_delivery_id = {delivery_id}`) without mutating the source event,
+        delivery, or attempts. The new generation copies a fresh snapshot of
+        the endpoint's current URL, safe headers, and encrypted secret.
+
+        Takes no request body. Requires `Idempotency-Key` (72-hour window).
+        Eligible only when the source delivery is in terminal `failed` state,
+        is not leased by a worker, the owning event has not expired, the target
+        endpoint is active and not deleted, and the organization is active.
+
+        **Required scope:** `deliveries:retry` (independent; does not imply
+        `deliveries:read`).
+      tags:
+        - Deliveries
+      security:
+        - BearerAuth: []
+      x-required-scopes:
+        - deliveries:retry
+      parameters:
+        - $ref: "#/components/parameters/DeliveryIDPath"
+        - $ref: "#/components/parameters/IdempotencyKeyHeader"
+      responses:
+        "200":
+          description: Idempotent replay of a previously created retry generation within 72 hours.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+            Location:
+              $ref: "#/components/headers/Location"
+            HookFlow-Idempotent-Replay:
+              $ref: "#/components/headers/IdempotentReplay"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RetryDeliveryResponse"
+        "201":
+          description: New delivery retry generation created and queued.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+            Location:
+              $ref: "#/components/headers/Location"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RetryDeliveryResponse"
+        "400":
+          description: Missing or invalid `Idempotency-Key` (`missing_idempotency_key`, `invalid_idempotency_key`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Insufficient scope (`insufficient_scope`) or inactive organization (`organization_suspended`, `organization_archived`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "409":
+          description: |
+            Retry conflict (`idempotency_key_conflict`, `endpoint_ineligible`,
+            `delivery_not_retryable`, `delivery_leased`, `event_expired`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/organizations/{organization_id}/endpoints:
+    post:
+      operationId: createEndpoint
+      summary: Create a webhook endpoint
+      description: |
+        Creates an `active` webhook endpoint with a freshly generated 32-byte
+        signing secret encrypted under the configured KEK provider. Returns the
+        one-time `whsec_` signing secret in the response body; secrets cannot
+        be read back later.
+
+        **Required scope:** `endpoints:write`.
+      tags:
+        - Endpoints
+      security:
+        - BearerAuth: []
+      x-required-scopes:
+        - endpoints:write
+      parameters:
+        - $ref: "#/components/parameters/OrganizationIDPath"
+      requestBody:
+        required: true
+        description: JSON object defining the new webhook endpoint name, destination HTTPS URL (port 443, public host), optional description, and optional allowlisted custom headers.
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateEndpointRequest"
+      responses:
+        "201":
+          description: Endpoint created. Includes one-time `secret` and strong `ETag`.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+            Location:
+              $ref: "#/components/headers/Location"
+            ETag:
+              $ref: "#/components/headers/StrongETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateEndpointResponse"
+        "400":
+          description: Validation failure (`invalid_body`, `unknown_field`, `forbidden_field`, `invalid_name`, `invalid_description`, `invalid_url`, `invalid_headers`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Insufficient scope (`insufficient_scope`) or inactive organization (`organization_suspended`, `organization_archived`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "409":
+          description: Active endpoint limit reached (`active_endpoint_cap`) or duplicate live name (`endpoint_name_conflict`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/SecretProviderUnavailable"
+
+    get:
+      operationId: listEndpoints
+      summary: List live webhook endpoints
+      description: |
+        Returns all non-deleted webhook endpoints belonging to the
+        authenticated organization, with redacted custom headers and without
+        signing secrets or entity tags.
+
+        **Required scope:** `endpoints:read` (or `endpoints:write`).
+      tags:
+        - Endpoints
+      security:
+        - BearerAuth: []
+      x-required-scopes:
+        - endpoints:read
+        - endpoints:write
+      parameters:
+        - $ref: "#/components/parameters/OrganizationIDPath"
+      responses:
+        "200":
+          description: List of live endpoints.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EndpointListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/ForbiddenScope"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/organizations/{organization_id}/endpoints/{endpoint_id}:
+    get:
+      operationId: getEndpoint
+      summary: Get a webhook endpoint
+      description: |
+        Returns one live webhook endpoint belonging to the authenticated
+        organization, with redacted custom headers, without any signing secret,
+        and accompanied by its Contract A strong `ETag` for optimistic
+        concurrency control.
+
+        **Required scope:** `endpoints:read` (or `endpoints:write`).
+      tags:
+        - Endpoints
+      security:
+        - BearerAuth: []
+      x-required-scopes:
+        - endpoints:read
+        - endpoints:write
+      parameters:
+        - $ref: "#/components/parameters/OrganizationIDPath"
+        - $ref: "#/components/parameters/EndpointIDPath"
+      responses:
+        "200":
+          description: Endpoint representation and strong `ETag`.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+            ETag:
+              $ref: "#/components/headers/StrongETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Endpoint"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/ForbiddenScope"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+    patch:
+      operationId: patchEndpoint
+      summary: Partially update a webhook endpoint
+      description: |
+        Updates one or more writable fields on a live endpoint using Contract A
+        optimistic concurrency (`If-Match` required). Omitting `description`
+        leaves it unchanged; passing `"description": null` clears it. Passing
+        `"http_headers": {}` clears custom headers.
+
+        Suspended organizations may rename, edit description, or pause an
+        endpoint, but may not change `url`, `http_headers`, or activate
+        (`status: "active"`). Archived organizations reject all writes.
+
+        **Required scope:** `endpoints:write`.
+      tags:
+        - Endpoints
+      security:
+        - BearerAuth: []
+      x-required-scopes:
+        - endpoints:write
+      parameters:
+        - $ref: "#/components/parameters/OrganizationIDPath"
+        - $ref: "#/components/parameters/EndpointIDPath"
+        - $ref: "#/components/parameters/IfMatchRequiredHeader"
+      requestBody:
+        required: true
+        description: Partial JSON object containing one or more writable endpoint fields (`name`, nullable `description`, `url`, `http_headers`, or `status`).
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PatchEndpointRequest"
+      responses:
+        "200":
+          description: Updated (or unchanged no-op) endpoint representation and strong `ETag`.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+            ETag:
+              $ref: "#/components/headers/StrongETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Endpoint"
+        "400":
+          description: Validation error (`empty_patch`, `invalid_if_match`, `invalid_body`, `unknown_field`, `forbidden_field`, `invalid_name`, `invalid_description`, `invalid_url`, `invalid_headers`, `invalid_status`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Insufficient scope (`insufficient_scope`) or organization policy restriction (`organization_suspended`, `organization_archived`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "409":
+          description: Active endpoint cap reached on activation (`active_endpoint_cap`) or duplicate live name (`endpoint_name_conflict`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "412":
+          $ref: "#/components/responses/PreconditionFailedWithETag"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "428":
+          $ref: "#/components/responses/PreconditionRequired"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+    delete:
+      operationId: deleteEndpoint
+      summary: Soft-delete a webhook endpoint
+      description: |
+        Unconditionally soft-deletes a live endpoint without requiring
+        `If-Match`. Preserves existing delivery snapshots for in-flight
+        deliveries.
+
+        **Required scope:** `endpoints:write`.
+      tags:
+        - Endpoints
+      security:
+        - BearerAuth: []
+      x-required-scopes:
+        - endpoints:write
+      parameters:
+        - $ref: "#/components/parameters/OrganizationIDPath"
+        - $ref: "#/components/parameters/EndpointIDPath"
+      responses:
+        "204":
+          description: Endpoint soft-deleted.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Insufficient scope (`insufficient_scope`) or archived organization (`organization_archived`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/organizations/{organization_id}/endpoints/{endpoint_id}/secret/rotate:
+    post:
+      operationId: rotateEndpointSecret
+      summary: Rotate an endpoint signing secret
+      description: |
+        Generates a new 32-byte signing secret, wraps it under the KEK provider,
+        and atomically updates the endpoint secret subject to `If-Match`.
+        Returns the new one-time `whsec_` secret and updated strong `ETag`.
+
+        Already-created deliveries retain their snapshotted previous secret;
+        receivers should verify both current and previous secrets during a
+        rotation transition window. Allowed for suspended organizations;
+        rejected for archived organizations.
+
+        **Required scope:** `endpoints:secrets:rotate` (independent; not
+        implied by `endpoints:write`).
+      tags:
+        - Endpoints
+      security:
+        - BearerAuth: []
+      x-required-scopes:
+        - endpoints:secrets:rotate
+      parameters:
+        - $ref: "#/components/parameters/OrganizationIDPath"
+        - $ref: "#/components/parameters/EndpointIDPath"
+        - $ref: "#/components/parameters/IfMatchRequiredHeader"
+      responses:
+        "200":
+          description: Secret rotated. Returns new one-time secret and updated strong `ETag`.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+            ETag:
+              $ref: "#/components/headers/StrongETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RotateEndpointSecretResponse"
+        "400":
+          description: Malformed `If-Match` header (`invalid_if_match`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Insufficient scope (`insufficient_scope`) or archived organization (`organization_archived`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "412":
+          $ref: "#/components/responses/PreconditionFailedWithETag"
+        "428":
+          $ref: "#/components/responses/PreconditionRequired"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/SecretProviderUnavailable"
+
+  /v1/organizations/{organization_id}/endpoints/{endpoint_id}/subscriptions:
+    get:
+      operationId: listEndpointSubscriptions
+      summary: List event-type subscriptions for an endpoint
+      description: |
+        Returns all routing rules (both active and inactive) for one live
+        endpoint, ordered lexicographically by `event_type`.
+
+        **Required scope:** `endpoints:read` (or `endpoints:write`).
+      tags:
+        - Endpoint Subscriptions
+      security:
+        - BearerAuth: []
+      x-required-scopes:
+        - endpoints:read
+        - endpoints:write
+      parameters:
+        - $ref: "#/components/parameters/OrganizationIDPath"
+        - $ref: "#/components/parameters/EndpointIDPath"
+      responses:
+        "200":
+          description: List of endpoint subscriptions.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EndpointSubscriptionListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/ForbiddenScope"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+    post:
+      operationId: createEndpointSubscription
+      summary: Create or reactivate an endpoint event-type subscription
+      description: |
+        Creates an exact-match event-type subscription (`201 Created` with
+        `Location`) or reactivates a previously deactivated subscription for
+        the same `event_type` (`200 OK`, no `Location`). Returns `409`
+        (`subscription_exists`) if the endpoint already has an active rule for
+        `event_type`. Wildcards and prefix globs are not supported.
+
+        **Required scope:** `endpoints:write`.
+      tags:
+        - Endpoint Subscriptions
+      security:
+        - BearerAuth: []
+      x-required-scopes:
+        - endpoints:write
+      parameters:
+        - $ref: "#/components/parameters/OrganizationIDPath"
+        - $ref: "#/components/parameters/EndpointIDPath"
+      requestBody:
+        required: true
+        description: JSON object specifying the exact lowercase `event_type` routing key to subscribe the endpoint to.
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateEndpointSubscriptionRequest"
+      responses:
+        "200":
+          description: Existing inactive subscription reactivated.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EndpointSubscription"
+        "201":
+          description: New subscription created.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+            Location:
+              $ref: "#/components/headers/Location"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EndpointSubscription"
+        "400":
+          description: Invalid body, unknown field, or invalid `event_type`.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Insufficient scope (`insufficient_scope`) or inactive organization (`organization_suspended`, `organization_archived`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "409":
+          description: An active subscription for this `event_type` already exists (`subscription_exists`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/organizations/{organization_id}/endpoints/{endpoint_id}/subscriptions/{subscription_id}:
+    delete:
+      operationId: deactivateEndpointSubscription
+      summary: Deactivate an endpoint event-type subscription
+      description: |
+        Deactivates one routing rule (`is_active: false`) and returns `200 OK`
+        with the resulting representation (not `204`). Repeating the request on
+        an already-inactive subscription is a no-op returning `200 OK`.
+
+        **Required scope:** `endpoints:write`.
+      tags:
+        - Endpoint Subscriptions
+      security:
+        - BearerAuth: []
+      x-required-scopes:
+        - endpoints:write
+      parameters:
+        - $ref: "#/components/parameters/OrganizationIDPath"
+        - $ref: "#/components/parameters/EndpointIDPath"
+        - $ref: "#/components/parameters/SubscriptionIDPath"
+      responses:
+        "200":
+          description: Deactivated subscription representation.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EndpointSubscription"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Insufficient scope (`insufficient_scope`) or archived organization (`organization_archived`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/organizations/{organization_id}/subscription:
+    get:
+      operationId: getOrganizationSubscription
+      summary: Get the current open organization subscription
+      description: |
+        Returns the organization's single currently open (non-canceled)
+        subscription period along with its Contract A strong `ETag` for
+        optimistic concurrency updates, or `404` when no open period exists.
+
+        **Required scope:** `billing:read` (or `billing:write`).
+      tags:
+        - Organization Subscriptions
+      security:
+        - BearerAuth: []
+      x-required-scopes:
+        - billing:read
+        - billing:write
+      parameters:
+        - $ref: "#/components/parameters/OrganizationIDPath"
+      responses:
+        "200":
+          description: Open organization subscription period.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+            ETag:
+              $ref: "#/components/headers/StrongETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrganizationSubscription"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/ForbiddenScope"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+    put:
+      operationId: putOrganizationSubscription
+      summary: Create or replace the open organization subscription
+      description: |
+        Creates the first open subscription period (`201 Created` with
+        `Location` and `ETag`) or replaces the current open period (`200 OK`
+        with `ETag`).
+
+        - When **no open period exists**, omit `If-Match`; providing `If-Match`
+          returns `412 precondition_failed` (without `ETag`).
+        - When **an open period exists**, `If-Match` is required (`428` if
+          missing, `412` with current `ETag` if stale/weak). A same-plan change
+          rewrites the open row; a plan change cancels the predecessor and
+          appends a new open row (`id` changes), returning `200 OK`.
+        - Terminal status `canceled` cannot be set via `PUT`; use `DELETE`.
+
+        **Required scope:** `billing:write`.
+      tags:
+        - Organization Subscriptions
+      security:
+        - BearerAuth: []
+      x-required-scopes:
+        - billing:write
+      parameters:
+        - $ref: "#/components/parameters/OrganizationIDPath"
+        - $ref: "#/components/parameters/IfMatchOptionalHeader"
+      requestBody:
+        required: true
+        description: Full replacement JSON object for creating or updating the organization's open subscription period (`plan`, non-terminal `status`, and optional period or trial timestamps).
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PutOrganizationSubscriptionRequest"
+      responses:
+        "200":
+          description: Open subscription updated, replaced on plan change, or unchanged no-op.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+            ETag:
+              $ref: "#/components/headers/StrongETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrganizationSubscription"
+        "201":
+          description: First open organization subscription created.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+            Location:
+              $ref: "#/components/headers/Location"
+            ETag:
+              $ref: "#/components/headers/StrongETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrganizationSubscription"
+        "400":
+          description: Validation error (`invalid_body`, `unknown_field`, `forbidden_field`, `invalid_plan`, `invalid_status`, `invalid_period`, `invalid_current_period_start`, `invalid_current_period_end`, `invalid_trial_ends_at`, `invalid_if_match`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Insufficient scope (`insufficient_scope`) or inactive organization (`organization_suspended`, `organization_archived`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "409":
+          description: Concurrent open subscription conflict (`subscription_exists`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "412":
+          description: Precondition failed (`precondition_failed`). Includes current `ETag` when an open period exists; omits `ETag` when no open period exists.
+          headers:
+            ETag:
+              $ref: "#/components/headers/StrongETag"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "428":
+          $ref: "#/components/responses/PreconditionRequired"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+    delete:
+      operationId: cancelOrganizationSubscription
+      summary: Cancel the current open organization subscription
+      description: |
+        Closes the single open subscription period (`status: "canceled"`,
+        `canceled_at` populated) without requiring `If-Match`. Canceled history
+        is preserved; repeating cancellation returns `404`. Allowed for
+        suspended organizations; rejected for archived organizations.
+
+        **Required scope:** `billing:write`.
+      tags:
+        - Organization Subscriptions
+      security:
+        - BearerAuth: []
+      x-required-scopes:
+        - billing:write
+      parameters:
+        - $ref: "#/components/parameters/OrganizationIDPath"
+      responses:
+        "200":
+          description: Canceled organization subscription period.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+            ETag:
+              $ref: "#/components/headers/StrongETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrganizationSubscription"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Insufficient scope (`insufficient_scope`) or archived organization (`organization_archived`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/organizations/{organization_id}/subscriptions:
+    get:
+      operationId: listOrganizationSubscriptions
+      summary: List organization subscription period history
+      description: |
+        Returns the complete append-only history of organization subscription
+        periods (both open and canceled) ordered newest first (`created_at DESC,
+        id DESC`) for auditing and lifecycle inspection.
+
+        **Required scope:** `billing:read` (or `billing:write`).
+      tags:
+        - Organization Subscriptions
+      security:
+        - BearerAuth: []
+      x-required-scopes:
+        - billing:read
+        - billing:write
+      parameters:
+        - $ref: "#/components/parameters/OrganizationIDPath"
+      responses:
+        "200":
+          description: Organization subscription history.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrganizationSubscriptionListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/ForbiddenScope"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/organizations/{organization_id}/operations/overview:
+    get:
+      operationId: getOperationalOverview
+      summary: Get operational delivery overview for an organization
+      description: |
+        Derives read-only aggregate event, delivery, latency (avg & p95 over up
+        to 10,000 recent attempts), and manual-retry effectiveness metrics for
+        the selected UTC observation window and the immediately preceding equal
+        window. Never exposes payloads, receiver URLs, headers, or secrets.
+
+        **Required scope:** `operations:read` (independent).
+      tags:
+        - Operations
+      security:
+        - BearerAuth: []
+      x-required-scopes:
+        - operations:read
+      parameters:
+        - $ref: "#/components/parameters/OrganizationIDPath"
+        - $ref: "#/components/parameters/OperationWindowQuery"
+      responses:
+        "200":
+          description: Operational overview aggregates.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationalOverview"
+        "400":
+          description: Unknown/duplicate parameter (`unknown_filter`, `invalid_filter`) or invalid `window` (`invalid_window`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/ForbiddenScope"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/organizations/{organization_id}/operations/endpoints:
+    get:
+      operationId: getOperationalEndpointHealth
+      summary: Get per-endpoint operational health indicators
+      description: |
+        Returns observed per-endpoint delivery activity, success rates, and
+        consecutive failure streaks (capped at 50 recent terminal deliveries)
+        inside the selected UTC observation window.
+
+        **Required scope:** `operations:read` (independent).
+      tags:
+        - Operations
+      security:
+        - BearerAuth: []
+      x-required-scopes:
+        - operations:read
+      parameters:
+        - $ref: "#/components/parameters/OrganizationIDPath"
+        - $ref: "#/components/parameters/OperationWindowQuery"
+        - name: limit
+          in: query
+          description: Maximum number of endpoints returned (1–100, default 50).
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+      responses:
+        "200":
+          description: Bounded per-endpoint health report.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationalEndpointHealthResponse"
+        "400":
+          description: Unknown/duplicate parameter, invalid `window`, or invalid `limit` (`invalid_limit`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/ForbiddenScope"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+webhooks:
+  webhookDelivery:
+    post:
+      operationId: receiveWebhookDelivery
+      summary: Outbound signed webhook HTTP delivery
+      description: |
+        Sent by the HookFlow Worker via HTTPS (port `443` only, redirects not
+        followed) to a subscribed active endpoint.
+
+        ## Signing Construction (Standard Webhooks v1)
+        - Canonical signed input: `webhook-id + "." + webhook-timestamp + "." + rawBody`
+        - Algorithm: `HMAC-SHA256` keyed with the **raw 32-byte secret**
+          obtained by stripping `whsec_` from the one-time endpoint secret and
+          decoding standard Base64.
+        - `webhook-signature` format: `v1,<standard-base64(HMAC-SHA256)>`
+          (single signature only).
+        - `webhook-id` is the delivery UUID (`deliveries.id`, equal to
+          `X-HookFlow-Delivery-Id`). Across automatic retries of the same
+          delivery, `webhook-id` stays constant while `webhook-timestamp` and
+          `webhook-signature` are regenerated fresh on every attempt.
+        - Manual retries (`POST /v1/deliveries/{delivery_id}/retry`) create a
+          new delivery with a new `webhook-id`.
+        - **`X-HookFlow-Event-Id` is NOT part of the HMAC canonical input** and
+          is therefore NOT cryptographically authenticated. Use `webhook-id`
+          for delivery-level deduplication across automatic retries, and embed
+          an application-owned event ID inside the signed JSON payload for
+          business-level deduplication across manual delivery generations.
+        - The HTTP body is the exact `payload` JSON object serialized from
+          PostgreSQL `jsonb::text` (not the `{event_type, payload}` ingestion
+          envelope). Always verify the signature over exact raw request bytes
+          before decoding JSON.
+      tags:
+        - Webhooks
+      security: []
+      parameters:
+        - name: webhook-id
+          in: header
+          required: true
+          description: Signed canonical lowercase delivery UUID (`deliveries.id`).
+          schema:
+            $ref: "#/components/schemas/CanonicalUUID"
+        - name: webhook-timestamp
+          in: header
+          required: true
+          description: Signed Unix epoch timestamp in integer seconds (unpadded ASCII decimal digits), regenerated on each attempt.
+          schema:
+            type: string
+            pattern: "^(0|[1-9][0-9]{0,18})$"
+        - name: webhook-signature
+          in: header
+          required: true
+          description: Single Standard Webhooks v1 HMAC-SHA256 signature (`v1,<std-base64>`).
+          schema:
+            type: string
+            pattern: "^v1,[A-Za-z0-9+/]{43}=$"
+        - name: X-HookFlow-Delivery-Id
+          in: header
+          required: true
+          description: Delivery UUID matching `webhook-id`.
+          schema:
+            $ref: "#/components/schemas/CanonicalUUID"
+        - name: X-HookFlow-Event-Id
+          in: header
+          required: true
+          description: Untrusted correlation header carrying the owning event UUID (`events.id`). NOT included in the HMAC canonical input; do not rely on it for security-sensitive deduplication.
+          schema:
+            $ref: "#/components/schemas/CanonicalUUID"
+        - name: X-HookFlow-Dispatch-Sequence
+          in: header
+          required: true
+          description: 1-based dispatch generation counter for this delivery.
+          schema:
+            type: string
+            pattern: "^[1-9][0-9]*$"
+      requestBody:
+        required: true
+        description: Exact `payload` JSON object from the ingested event (serialized from PostgreSQL `jsonb::text`).
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        "200":
+          description: Any `2xx` response acknowledges successful delivery.
+        "400":
+          description: Non-retryable `4xx` (other than `408`/`429`) or any `3xx` redirect marks the delivery as a terminal failure.
+        "429":
+          description: Retryable failure; HookFlow honors valid `Retry-After` (capped at 1 hour).
+        "500":
+          description: Retryable failure (`408`, `429`, `5xx`); scheduled on the deterministic retry ladder up to 8 attempts / 12 hours.
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: HookFlow API Key
+      description: Organization-scoped API key issued by `cmd/apikey create` (43-character unpadded base64url).
+
+  headers:
+    CacheControlNoStore:
+      description: Prevents intermediary and client caching of authenticated or health responses.
+      schema:
+        type: string
+        const: no-store
+    XContentTypeOptions:
+      description: MIME-sniffing protection header sent on health probes.
+      schema:
+        type: string
+        const: nosniff
+    Location:
+      description: Relative URI path of the created or targeted resource.
+      schema:
+        type: string
+    StrongETag:
+      description: Contract A strong entity tag (`"hf1-..."`) used for `If-Match` optimistic concurrency.
+      schema:
+        type: string
+        example: '"hf1-0123456789abcdef"'
+    IdempotentReplay:
+      description: Present and set to `"true"` when the response replays an earlier idempotent acceptance.
+      schema:
+        type: string
+        const: "true"
+    WWWAuthenticateBearer:
+      description: RFC 6750 Bearer challenge without error description.
+      schema:
+        type: string
+        const: Bearer
+    Allow:
+      description: Comma-separated HTTP methods supported on this path.
+      schema:
+        type: string
+
+  parameters:
+    OrganizationIDPath:
+      name: organization_id
+      in: path
+      required: true
+      description: Authenticated organization's canonical UUID. Mismatched or invalid UUIDs return `404`.
+      schema:
+        $ref: "#/components/schemas/CanonicalUUID"
+    EndpointIDPath:
+      name: endpoint_id
+      in: path
+      required: true
+      description: Target endpoint UUID.
+      schema:
+        $ref: "#/components/schemas/CanonicalUUID"
+    SubscriptionIDPath:
+      name: subscription_id
+      in: path
+      required: true
+      description: Target endpoint subscription UUID.
+      schema:
+        $ref: "#/components/schemas/CanonicalUUID"
+    EventIDPath:
+      name: event_id
+      in: path
+      required: true
+      description: Target canonical lowercase event UUID.
+      schema:
+        $ref: "#/components/schemas/CanonicalUUID"
+    DeliveryIDPath:
+      name: delivery_id
+      in: path
+      required: true
+      description: Target canonical lowercase delivery UUID.
+      schema:
+        $ref: "#/components/schemas/CanonicalUUID"
+    IdempotencyKeyHeader:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Caller-generated idempotency key (exact single header, 1–200 UTF-8 bytes, no control characters; retained for 72 hours).
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 200
+    IfMatchRequiredHeader:
+      name: If-Match
+      in: header
+      required: true
+      description: Strong entity-tag list (e.g. `"hf1-..."`) or `*` matching the current representation.
+      schema:
+        type: string
+        minLength: 1
+    IfMatchOptionalHeader:
+      name: If-Match
+      in: header
+      required: false
+      description: Omit when creating the first open subscription; required when replacing an existing open subscription.
+      schema:
+        type: string
+        minLength: 1
+    CursorQuery:
+      name: cursor
+      in: query
+      required: false
+      description: Opaque HMAC-signed continuation cursor from `next_cursor` (max 2048 bytes), bound to bearer token, route, organization, and filters.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 2048
+    PageSizeQuery:
+      name: page_size
+      in: query
+      required: false
+      description: Maximum number of rows per page (1–100, default 50).
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 50
+    OperationWindowQuery:
+      name: window
+      in: query
+      required: false
+      description: Closed UTC observation window (`1h`, `24h`, `7d`, or `30d`; default `24h`).
+      schema:
+        $ref: "#/components/schemas/OperationWindow"
+
+  responses:
+    HealthMethodNotAllowed:
+      description: HTTP method other than GET on a health probe.
+      headers:
+        Allow:
+          $ref: "#/components/headers/Allow"
+        Cache-Control:
+          $ref: "#/components/headers/CacheControlNoStore"
+        X-Content-Type-Options:
+          $ref: "#/components/headers/XContentTypeOptions"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/HealthErrorResponse"
+    Unauthorized:
+      description: Missing, malformed, unknown, revoked, or expired API key (`invalid_api_key`).
+      headers:
+        WWW-Authenticate:
+          $ref: "#/components/headers/WWWAuthenticateBearer"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+    ForbiddenScope:
+      description: Authenticated API key does not grant the required scope (`insufficient_scope`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+    NotFound:
+      description: Resource does not exist, belongs to another organization, or path identifier is not a valid UUID (`not_found`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+    MethodNotAllowed:
+      description: HTTP method is not supported for this route (`method_not_allowed`).
+      headers:
+        Allow:
+          $ref: "#/components/headers/Allow"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+    PayloadTooLarge:
+      description: Management request body exceeds the 1 MiB limit (`payload_too_large`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+    PreconditionFailedWithETag:
+      description: Supplied `If-Match` validator does not match the current strong `ETag` (`precondition_failed`).
+      headers:
+        ETag:
+          $ref: "#/components/headers/StrongETag"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+    PreconditionRequired:
+      description: Required `If-Match` header is missing (`precondition_required`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+    InternalError:
+      description: Unexpected server error (`internal_error`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+    SecretProviderUnavailable:
+      description: Configured KEK provider is temporarily unavailable (`secret_provider_unavailable`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+
+  schemas:
+    CanonicalUUID:
+      type: string
+      description: Canonical lowercase hyphenated UUID string (36 ASCII characters).
+      format: uuid
+      pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+      example: "019372a0-4c6a-7000-8000-000000000001"
+
+    EventType:
+      type: string
+      description: Exact lowercase event routing key (1 to 160 characters from `a-z`, `0-9`, `_`, `.`, `-`; no wildcards).
+      minLength: 1
+      maxLength: 160
+      pattern: "^[a-z0-9_.-]{1,160}$"
+      example: "order.created"
+
+    DeliveryState:
+      type: string
+      description: Persisted lifecycle state of a webhook delivery row.
+      enum:
+        - pending
+        - retrying
+        - succeeded
+        - failed
+        - expired
+
+    AttemptOutcome:
+      type: string
+      description: Stored classification of one completed HTTP delivery execution attempt.
+      enum:
+        - success
+        - retryable_failure
+        - terminal_failure
+
+    AttemptErrorClass:
+      type:
+        - string
+        - "null"
+      description: Categorized failure reason for a failed delivery attempt, or null on success.
+      enum:
+        - timeout
+        - connect
+        - tls
+        - dns
+        - http_status
+        - internal
+        - null
+
+    EndpointStatus:
+      type: string
+      description: Operational state of a live webhook endpoint (`active` receives fan-out; `paused` does not).
+      enum:
+        - active
+        - paused
+
+    OrganizationPlan:
+      type: string
+      description: Schema-approved organization subscription plan tier.
+      enum:
+        - free
+        - pro
+        - enterprise
+
+    OrganizationSubscriptionOpenStatus:
+      type: string
+      description: Non-terminal lifecycle status accepted when creating or replacing an open organization subscription.
+      enum:
+        - trialing
+        - active
+        - past_due
+        - incomplete
+
+    OrganizationSubscriptionStatus:
+      type: string
+      description: Stored organization subscription lifecycle status, including terminal `canceled`.
+      enum:
+        - trialing
+        - active
+        - past_due
+        - canceled
+        - incomplete
+
+    OperationWindow:
+      type: string
+      description: Closed UTC observation window supported by operational observability endpoints.
+      enum:
+        - 1h
+        - 24h
+        - 7d
+        - 30d
+
+    ProblemDetails:
+      type: object
+      description: RFC 9457 Problem Details error document returned by all `/v1/` routes.
+      additionalProperties: false
+      required:
+        - type
+        - title
+        - status
+        - detail
+        - code
+      properties:
+        type:
+          type: string
+          const: about:blank
+        title:
+          type: string
+          example: Bad Request
+        status:
+          type: integer
+          minimum: 400
+          maximum: 599
+          example: 400
+        detail:
+          type: string
+          example: event_type is required
+        code:
+          type: string
+          example: invalid_event_type
+        field:
+          type: string
+          description: Present when the error identifies a specific request field or query parameter.
+          example: event_type
+
+    HealthLiveResponse:
+      type: object
+      description: JSON payload returned when the HTTP liveness probe succeeds.
+      additionalProperties: false
+      required:
+        - status
+      properties:
+        status:
+          type: string
+          const: ok
+
+    HealthReadyResponse:
+      type: object
+      description: JSON payload returned when PostgreSQL readiness succeeds.
+      additionalProperties: false
+      required:
+        - status
+      properties:
+        status:
+          type: string
+          const: ready
+
+    HealthUnavailableResponse:
+      type: object
+      description: JSON payload returned with HTTP 503 when PostgreSQL readiness fails.
+      additionalProperties: false
+      required:
+        - status
+      properties:
+        status:
+          type: string
+          const: unavailable
+
+    HealthErrorResponse:
+      type: object
+      description: Plain JSON error returned when an unsupported HTTP method targets a health probe.
+      additionalProperties: false
+      required:
+        - error
+      properties:
+        error:
+          type: string
+          const: method_not_allowed
+
+    IngestEventRequest:
+      type: object
+      description: I-JSON event ingestion envelope containing an exact `event_type` and JSON object `payload`.
+      additionalProperties: false
+      required:
+        - event_type
+        - payload
+      properties:
+        event_type:
+          $ref: "#/components/schemas/EventType"
+        payload:
+          type: object
+          description: Arbitrary JSON object payload delivered as the webhook HTTP body. Must comply with I-JSON rules (no duplicate keys, safe integers within `±(2^53-1)`, finite numbers).
+          additionalProperties: true
+
+    IngestEventResponse:
+      type: object
+      description: Confirmation returned by `POST /v1/events` on initial acceptance or idempotent replay.
+      additionalProperties: false
+      required:
+        - event_id
+        - destination_count
+        - received_at
+      properties:
+        event_id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        destination_count:
+          type: integer
+          minimum: 0
+        received_at:
+          type: string
+          format: date-time
+
+    EventDeliveryCounts:
+      type: object
+      description: Aggregate delivery counts broken down by generation and state for one event.
+      additionalProperties: false
+      required:
+        - total
+        - initial_total
+        - retry_total
+        - pending
+        - retrying
+        - succeeded
+        - failed
+        - expired
+      properties:
+        total:
+          type: integer
+          minimum: 0
+        initial_total:
+          type: integer
+          minimum: 0
+        retry_total:
+          type: integer
+          minimum: 0
+        pending:
+          type: integer
+          minimum: 0
+        retrying:
+          type: integer
+          minimum: 0
+        succeeded:
+          type: integer
+          minimum: 0
+        failed:
+          type: integer
+          minimum: 0
+        expired:
+          type: integer
+          minimum: 0
+
+    EventSummary:
+      type: object
+      description: Summary projection of an ingested event without its JSON payload.
+      additionalProperties: false
+      required:
+        - id
+        - type
+        - received_at
+        - created_at
+        - delivery_summary
+      properties:
+        id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        type:
+          $ref: "#/components/schemas/EventType"
+        received_at:
+          type: string
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+        delivery_summary:
+          $ref: "#/components/schemas/EventDeliveryCounts"
+
+    EventListResponse:
+      type: object
+      description: Keyset-paginated list of organization event summaries.
+      additionalProperties: false
+      required:
+        - events
+      properties:
+        events:
+          type: array
+          items:
+            $ref: "#/components/schemas/EventSummary"
+        next_cursor:
+          type: string
+          description: Present when additional pages remain.
+
+    EventDetail:
+      type: object
+      description: Full detail view of one ingested event including stored payload and up to 100 delivery summaries.
+      additionalProperties: false
+      required:
+        - id
+        - type
+        - received_at
+        - created_at
+        - delivery_summary
+        - payload
+        - destination_count
+        - deliveries
+      properties:
+        id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        type:
+          $ref: "#/components/schemas/EventType"
+        received_at:
+          type: string
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+        delivery_summary:
+          $ref: "#/components/schemas/EventDeliveryCounts"
+        payload:
+          type: object
+          additionalProperties: true
+        destination_count:
+          type: integer
+          minimum: 0
+        deliveries:
+          type: array
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/DeliverySummary"
+        deliveries_truncated:
+          type: boolean
+          description: Present and `true` when more than 100 deliveries exist for this event.
+
+    DeliverySummary:
+      type: object
+      description: Bounded projection of one webhook delivery row including generation lineage and sanitized diagnostics.
+      additionalProperties: false
+      required:
+        - id
+        - event_id
+        - endpoint_id
+        - state
+        - attempt_count
+        - in_progress
+        - generation
+        - parent_delivery_id
+        - created_at
+        - next_attempt_at
+        - last_attempt_at
+        - completed_at
+        - last_response_status
+      properties:
+        id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        event_id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        endpoint_id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        state:
+          $ref: "#/components/schemas/DeliveryState"
+        attempt_count:
+          type: integer
+          minimum: 0
+        in_progress:
+          type: boolean
+          description: Derived from live worker lease expiry; never a stored state.
+        generation:
+          type: integer
+          minimum: 1
+        parent_delivery_id:
+          type:
+            - string
+            - "null"
+          format: uuid
+        created_at:
+          type: string
+          format: date-time
+        next_attempt_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+        last_attempt_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+        completed_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+        last_response_status:
+          type:
+            - integer
+            - "null"
+          minimum: 100
+          maximum: 599
+        lease_expires_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+        diagnostic:
+          type: string
+          maxLength: 500
+          description: Redacted, bounded last diagnostic message when present.
+
+    DeliveryListResponse:
+      type: object
+      description: Keyset-paginated list of organization delivery summaries.
+      additionalProperties: false
+      required:
+        - deliveries
+      properties:
+        deliveries:
+          type: array
+          items:
+            $ref: "#/components/schemas/DeliverySummary"
+        next_cursor:
+          type: string
+
+    DeliveryDetail:
+      type: object
+      description: Single delivery projection enriched with owning event type and last update timestamp.
+      additionalProperties: false
+      required:
+        - id
+        - event_id
+        - endpoint_id
+        - state
+        - attempt_count
+        - in_progress
+        - generation
+        - parent_delivery_id
+        - created_at
+        - next_attempt_at
+        - last_attempt_at
+        - completed_at
+        - last_response_status
+        - event_type
+        - updated_at
+      properties:
+        id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        event_id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        endpoint_id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        state:
+          $ref: "#/components/schemas/DeliveryState"
+        attempt_count:
+          type: integer
+          minimum: 0
+        in_progress:
+          type: boolean
+        generation:
+          type: integer
+          minimum: 1
+        parent_delivery_id:
+          type:
+            - string
+            - "null"
+          format: uuid
+        created_at:
+          type: string
+          format: date-time
+        next_attempt_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+        last_attempt_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+        completed_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+        last_response_status:
+          type:
+            - integer
+            - "null"
+          minimum: 100
+          maximum: 599
+        lease_expires_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+        diagnostic:
+          type: string
+          maxLength: 500
+        event_type:
+          $ref: "#/components/schemas/EventType"
+        updated_at:
+          type: string
+          format: date-time
+
+    Attempt:
+      type: object
+      description: Stored record of one completed HTTP delivery attempt without receiver headers or response body snippets.
+      additionalProperties: false
+      required:
+        - attempt_number
+        - outcome
+        - response_status
+        - error_class
+        - duration_ms
+        - started_at
+        - finished_at
+      properties:
+        attempt_number:
+          type: integer
+          minimum: 1
+        outcome:
+          $ref: "#/components/schemas/AttemptOutcome"
+        response_status:
+          type:
+            - integer
+            - "null"
+          minimum: 100
+          maximum: 599
+        error_class:
+          $ref: "#/components/schemas/AttemptErrorClass"
+        error_message:
+          type: string
+          maxLength: 500
+        duration_ms:
+          type:
+            - integer
+            - "null"
+          minimum: 0
+        started_at:
+          type: string
+          format: date-time
+        finished_at:
+          type: string
+          format: date-time
+
+    AttemptListResponse:
+      type: object
+      description: Keyset-paginated list of delivery attempts ordered oldest first by attempt number.
+      additionalProperties: false
+      required:
+        - attempts
+      properties:
+        attempts:
+          type: array
+          items:
+            $ref: "#/components/schemas/Attempt"
+        next_cursor:
+          type: string
+
+    RetryDeliveryResponse:
+      type: object
+      description: Newly created (or idempotently replayed) manual retry delivery generation.
+      additionalProperties: false
+      required:
+        - id
+        - event_id
+        - endpoint_id
+        - generation
+        - parent_delivery_id
+        - state
+        - attempt_count
+        - created_at
+      properties:
+        id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        event_id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        endpoint_id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        generation:
+          type: integer
+          minimum: 2
+        parent_delivery_id:
+          type:
+            - string
+            - "null"
+          format: uuid
+        state:
+          $ref: "#/components/schemas/DeliveryState"
+        attempt_count:
+          type: integer
+          minimum: 0
+        created_at:
+          type: string
+          format: date-time
+
+    AllowedCustomHeaders:
+      type: object
+      description: |
+        Allowlisted custom headers transmitted with outbound webhook deliveries.
+        Header names are normalized to lowercase and restricted to:
+        `x-tenant`, `x-tenant-id`, `x-trace-id`, `x-event-version`,
+        `x-token-count`, and `x-tokenizer-version`. Credential-bearing and
+        unsupported names are rejected with `400 invalid_headers`. Max 32
+        entries, 4096 bytes per value, 16 KiB combined.
+      maxProperties: 32
+      additionalProperties:
+        type: string
+        maxLength: 4096
+
+    Endpoint:
+      type: object
+      description: Public redacted representation of a live organization webhook endpoint.
+      additionalProperties: false
+      required:
+        - id
+        - name
+        - description
+        - url
+        - status
+        - signing_scheme
+        - http_headers
+      properties:
+        id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        description:
+          type:
+            - string
+            - "null"
+          maxLength: 500
+        url:
+          type: string
+          format: uri
+          maxLength: 2048
+          example: https://hooks.example.com/hookflow
+        status:
+          $ref: "#/components/schemas/EndpointStatus"
+        signing_scheme:
+          type: string
+          const: hmac_sha256
+        http_headers:
+          $ref: "#/components/schemas/AllowedCustomHeaders"
+
+    CreateEndpointRequest:
+      type: object
+      description: Request document for creating a new active webhook endpoint.
+      additionalProperties: false
+      required:
+        - name
+        - url
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        description:
+          type:
+            - string
+            - "null"
+          maxLength: 500
+        url:
+          type: string
+          format: uri
+          maxLength: 2048
+          description: Absolute HTTPS URL on port 443 targeting a non-prohibited public host.
+        http_headers:
+          $ref: "#/components/schemas/AllowedCustomHeaders"
+
+    CreateEndpointResponse:
+      type: object
+      description: Newly created webhook endpoint together with its one-time `whsec_` signing secret.
+      additionalProperties: false
+      required:
+        - id
+        - name
+        - description
+        - url
+        - status
+        - signing_scheme
+        - http_headers
+        - secret
+      properties:
+        id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        description:
+          type:
+            - string
+            - "null"
+          maxLength: 500
+        url:
+          type: string
+          format: uri
+          maxLength: 2048
+        status:
+          $ref: "#/components/schemas/EndpointStatus"
+        signing_scheme:
+          type: string
+          const: hmac_sha256
+        http_headers:
+          $ref: "#/components/schemas/AllowedCustomHeaders"
+        secret:
+          type: string
+          description: One-time webhook signing secret (`whsec_` + standard Base64 of 32 random bytes). Never disclosed again.
+          pattern: "^whsec_[A-Za-z0-9+/]{43}=$"
+          example: "whsec_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+
+    EndpointListResponse:
+      type: object
+      description: Collection of all non-deleted webhook endpoints for an organization.
+      additionalProperties: false
+      required:
+        - endpoints
+      properties:
+        endpoints:
+          type: array
+          items:
+            $ref: "#/components/schemas/Endpoint"
+
+    PatchEndpointRequest:
+      type: object
+      description: Partial update document containing at least one writable endpoint field.
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        description:
+          type:
+            - string
+            - "null"
+          maxLength: 500
+        url:
+          type: string
+          format: uri
+          maxLength: 2048
+        http_headers:
+          $ref: "#/components/schemas/AllowedCustomHeaders"
+        status:
+          $ref: "#/components/schemas/EndpointStatus"
+
+    RotateEndpointSecretResponse:
+      type: object
+      description: One-time disclosure payload returned after rotating an endpoint signing secret.
+      additionalProperties: false
+      required:
+        - secret
+      properties:
+        secret:
+          type: string
+          description: Newly generated one-time webhook signing secret (`whsec_` + standard Base64 of 32 random bytes).
+          pattern: "^whsec_[A-Za-z0-9+/]{43}=$"
+          example: "whsec_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+
+    EndpointSubscription:
+      type: object
+      description: Exact-match event-type routing rule attached to a webhook endpoint.
+      additionalProperties: false
+      required:
+        - id
+        - endpoint_id
+        - event_type
+        - is_active
+      properties:
+        id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        endpoint_id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        event_type:
+          $ref: "#/components/schemas/EventType"
+        is_active:
+          type: boolean
+
+    EndpointSubscriptionListResponse:
+      type: object
+      description: Collection of active and inactive event-type subscriptions for an endpoint.
+      additionalProperties: false
+      required:
+        - subscriptions
+      properties:
+        subscriptions:
+          type: array
+          items:
+            $ref: "#/components/schemas/EndpointSubscription"
+
+    CreateEndpointSubscriptionRequest:
+      type: object
+      description: Request document specifying the exact `event_type` to subscribe an endpoint to.
+      additionalProperties: false
+      required:
+        - event_type
+      properties:
+        event_type:
+          $ref: "#/components/schemas/EventType"
+
+    OrganizationSubscription:
+      type: object
+      description: Stored organization-level subscription period document.
+      additionalProperties: false
+      required:
+        - id
+        - plan
+        - status
+        - current_period_start
+        - current_period_end
+        - trial_ends_at
+        - canceled_at
+        - created_at
+        - updated_at
+      properties:
+        id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        plan:
+          $ref: "#/components/schemas/OrganizationPlan"
+        status:
+          $ref: "#/components/schemas/OrganizationSubscriptionStatus"
+        current_period_start:
+          type:
+            - string
+            - "null"
+          format: date-time
+        current_period_end:
+          type:
+            - string
+            - "null"
+          format: date-time
+        trial_ends_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+        canceled_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    OrganizationSubscriptionListResponse:
+      type: object
+      description: Append-only list of organization subscription periods ordered newest first.
+      additionalProperties: false
+      required:
+        - subscriptions
+      properties:
+        subscriptions:
+          type: array
+          items:
+            $ref: "#/components/schemas/OrganizationSubscription"
+
+    PutOrganizationSubscriptionRequest:
+      type: object
+      description: Full replacement document for creating or updating an open organization subscription period.
+      additionalProperties: false
+      required:
+        - plan
+        - status
+      properties:
+        plan:
+          $ref: "#/components/schemas/OrganizationPlan"
+        status:
+          $ref: "#/components/schemas/OrganizationSubscriptionOpenStatus"
+        current_period_start:
+          type:
+            - string
+            - "null"
+          format: date-time
+        current_period_end:
+          type:
+            - string
+            - "null"
+          format: date-time
+        trial_ends_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+
+    OperationWindowRange:
+      type: object
+      description: Half-open UTC time range `[from, to)` and width in seconds for an operational aggregate query.
+      additionalProperties: false
+      required:
+        - from
+        - to
+        - seconds
+      properties:
+        from:
+          type: string
+          format: date-time
+        to:
+          type: string
+          format: date-time
+        seconds:
+          type: integer
+          minimum: 1
+
+    OperationalDeliveryCounts:
+      type: object
+      description: Aggregate delivery cohort counts and success rate inside an observation window.
+      additionalProperties: false
+      required:
+        - total
+        - initial
+        - retry
+        - pending
+        - retrying
+        - succeeded
+        - failed
+        - expired
+        - terminal
+        - success_rate
+      properties:
+        total:
+          type: integer
+          minimum: 0
+        initial:
+          type: integer
+          minimum: 0
+        retry:
+          type: integer
+          minimum: 0
+        pending:
+          type: integer
+          minimum: 0
+        retrying:
+          type: integer
+          minimum: 0
+        succeeded:
+          type: integer
+          minimum: 0
+        failed:
+          type: integer
+          minimum: 0
+        expired:
+          type: integer
+          minimum: 0
+        terminal:
+          type: integer
+          minimum: 0
+        success_rate:
+          type:
+            - number
+            - "null"
+          minimum: 0
+          maximum: 1
+
+    OperationalRetryEffectiveness:
+      type: object
+      description: Outcome summary for manual retry generations (`generation > 1`) created inside an observation window.
+      additionalProperties: false
+      required:
+        - generations
+        - succeeded
+        - failed
+        - expired
+        - in_progress
+        - terminal
+        - success_rate
+      properties:
+        generations:
+          type: integer
+          minimum: 0
+        succeeded:
+          type: integer
+          minimum: 0
+        failed:
+          type: integer
+          minimum: 0
+        expired:
+          type: integer
+          minimum: 0
+        in_progress:
+          type: integer
+          minimum: 0
+        terminal:
+          type: integer
+          minimum: 0
+        success_rate:
+          type:
+            - number
+            - "null"
+          minimum: 0
+          maximum: 1
+
+    OperationalLatency:
+      type: object
+      description: Average and p95 attempt duration metrics computed over completed attempts in a window.
+      additionalProperties: false
+      required:
+        - attempts
+        - avg_ms
+        - p95_ms
+        - sampled
+      properties:
+        attempts:
+          type: integer
+          minimum: 0
+        avg_ms:
+          type: number
+          minimum: 0
+        p95_ms:
+          type: number
+          minimum: 0
+        sampled:
+          type: boolean
+
+    OperationalOverview:
+      type: object
+      description: Organization-level operational overview comparing the current observation window against the preceding equal window.
+      additionalProperties: false
+      required:
+        - window
+        - previous_window
+        - events_accepted
+        - deliveries
+        - previous_deliveries
+        - latency
+        - previous_latency
+        - retries
+        - observed_at
+      properties:
+        window:
+          $ref: "#/components/schemas/OperationWindowRange"
+        previous_window:
+          $ref: "#/components/schemas/OperationWindowRange"
+        events_accepted:
+          type: integer
+          minimum: 0
+        deliveries:
+          $ref: "#/components/schemas/OperationalDeliveryCounts"
+        previous_deliveries:
+          $ref: "#/components/schemas/OperationalDeliveryCounts"
+        latency:
+          $ref: "#/components/schemas/OperationalLatency"
+        previous_latency:
+          $ref: "#/components/schemas/OperationalLatency"
+        retries:
+          $ref: "#/components/schemas/OperationalRetryEffectiveness"
+        observed_at:
+          type: string
+          format: date-time
+
+    OperationalEndpointHealth:
+      type: object
+      description: Observed delivery activity, success rate, and consecutive failure streak for one endpoint inside a window.
+      additionalProperties: false
+      required:
+        - endpoint_id
+        - name
+        - status
+        - deliveries
+        - succeeded
+        - failed
+        - expired
+        - in_progress
+        - terminal
+        - success_rate
+        - consecutive_failures
+        - streak_capped
+      properties:
+        endpoint_id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        name:
+          type: string
+        status:
+          $ref: "#/components/schemas/EndpointStatus"
+        deliveries:
+          type: integer
+          minimum: 0
+        succeeded:
+          type: integer
+          minimum: 0
+        failed:
+          type: integer
+          minimum: 0
+        expired:
+          type: integer
+          minimum: 0
+        in_progress:
+          type: integer
+          minimum: 0
+        terminal:
+          type: integer
+          minimum: 0
+        success_rate:
+          type:
+            - number
+            - "null"
+          minimum: 0
+          maximum: 1
+        consecutive_failures:
+          type: integer
+          minimum: 0
+        streak_capped:
+          type: boolean
+        last_succeeded_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+        last_failed_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+        last_succeeded_delivery_id:
+          type:
+            - string
+            - "null"
+          format: uuid
+        last_failed_delivery_id:
+          type:
+            - string
+            - "null"
+          format: uuid
+
+    OperationalEndpointHealthResponse:
+      type: object
+      description: Bounded per-endpoint operational health report for an organization and observation window.
+      additionalProperties: false
+      required:
+        - window
+        - endpoints
+        - limit
+        - truncated
+        - observed_at
+      properties:
+        window:
+          $ref: "#/components/schemas/OperationWindowRange"
+        endpoints:
+          type: array
+          items:
+            $ref: "#/components/schemas/OperationalEndpointHealth"
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 100
+        truncated:
+          type: boolean
+        observed_at:
+          type: string
+          format: date-time

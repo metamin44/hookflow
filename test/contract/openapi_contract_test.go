@@ -1,0 +1,606 @@
+package contract_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"go.yaml.in/yaml/v3"
+
+	eventapp "github.com/metamin44/hookflow/internal/app/event"
+	"github.com/metamin44/hookflow/internal/app/management"
+	"github.com/metamin44/hookflow/internal/modules/apikey"
+	"github.com/metamin44/hookflow/internal/modules/endpoint"
+	"github.com/metamin44/hookflow/internal/modules/history"
+	"github.com/metamin44/hookflow/internal/modules/orgsubscription"
+	"github.com/metamin44/hookflow/internal/modules/subscription"
+	platformhttp "github.com/metamin44/hookflow/internal/platform/http"
+	"github.com/metamin44/hookflow/internal/platform/kek"
+	"github.com/metamin44/hookflow/internal/platform/signing"
+	hookflow "github.com/metamin44/hookflow/sdk/go"
+	"github.com/metamin44/hookflow/sdk/go/webhook"
+)
+
+const sampleUUID = "019372a0-4c6a-7000-8000-000000000001"
+
+type stubDB struct{}
+
+func (stubDB) BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error) {
+	return nil, errors.New("stub db")
+}
+
+func (stubDB) QueryRow(context.Context, string, ...any) pgx.Row {
+	return stubRow{}
+}
+
+func (stubDB) Query(context.Context, string, ...any) (pgx.Rows, error) {
+	return nil, errors.New("stub db")
+}
+
+func (stubDB) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
+	return pgconn.CommandTag{}, errors.New("stub db")
+}
+
+type stubRow struct{}
+
+func (stubRow) Scan(...any) error { return pgx.ErrNoRows }
+
+type stubProvider struct{}
+
+func (stubProvider) Wrap(context.Context, []byte, kek.Context) (kek.Wrapped, error) {
+	return kek.Wrapped{}, errors.New("stub provider")
+}
+
+func (stubProvider) Unwrap(context.Context, kek.Wrapped, kek.Context) ([]byte, error) {
+	return nil, errors.New("stub provider")
+}
+
+func (stubProvider) CurrentKID() string { return "stub-kid" }
+
+type stubEvents struct{}
+
+func (stubEvents) AcceptEvent(context.Context, eventapp.AcceptInput) (eventapp.Result, error) {
+	return eventapp.Result{}, errors.New("stub events")
+}
+
+type stubPinger struct{ err error }
+
+func (p stubPinger) Ping(context.Context) error { return p.err }
+
+func buildLiveRouter(t *testing.T, pingErr error) *http.ServeMux {
+	t.Helper()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	service, err := management.NewService(stubDB{}, stubProvider{}, 100, logger, rand.Reader)
+	if err != nil {
+		t.Fatalf("management.NewService: %v", err)
+	}
+	auth, err := management.NewAuthenticator(stubDB{}, apikey.NewVerifier())
+	if err != nil {
+		t.Fatalf("management.NewAuthenticator: %v", err)
+	}
+	mgmt, err := management.NewHandler(service, auth, stubEvents{}, logger)
+	if err != nil {
+		t.Fatalf("management.NewHandler: %v", err)
+	}
+	mux := http.NewServeMux()
+	mux.Handle("/", platformhttp.NewHandler(stubPinger{err: pingErr}, logger))
+	mgmt.Register(mux)
+	return mux
+}
+
+type openAPIDoc struct {
+	OpenAPI    string                    `yaml:"openapi"`
+	Info       map[string]any            `yaml:"info"`
+	Paths      map[string]map[string]any `yaml:"paths"`
+	Webhooks   map[string]map[string]any `yaml:"webhooks"`
+	Components map[string]map[string]any `yaml:"components"`
+}
+
+func loadOpenAPI(t *testing.T) (openAPIDoc, map[string]any) {
+	t.Helper()
+	path := filepath.Join("..", "..", "api", "openapi.yaml")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	var doc openAPIDoc
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("parse OpenAPI YAML: %v", err)
+	}
+	var generic map[string]any
+	if err := yaml.Unmarshal(raw, &generic); err != nil {
+		t.Fatalf("parse OpenAPI generic YAML: %v", err)
+	}
+	return doc, generic
+}
+
+func TestOpenAPIStructureRefsAndLiveRouterParity(t *testing.T) {
+	doc, generic := loadOpenAPI(t)
+
+	if doc.OpenAPI != "3.1.0" {
+		t.Fatalf("openapi = %q, want 3.1.0", doc.OpenAPI)
+	}
+	if doc.Info["title"] != "HookFlow API" {
+		t.Fatalf("unexpected info.title = %v", doc.Info["title"])
+	}
+
+	// Verify BearerAuth security scheme exists.
+	secSchemes, ok := doc.Components["securitySchemes"]
+	if !ok {
+		t.Fatal("missing components.securitySchemes")
+	}
+	bearer, ok := secSchemes["BearerAuth"].(map[string]any)
+	if !ok || bearer["type"] != "http" || bearer["scheme"] != "bearer" {
+		t.Fatalf("invalid BearerAuth security scheme: %#v", secSchemes["BearerAuth"])
+	}
+
+	// Verify every $ref in the entire OpenAPI document resolves cleanly.
+	assertAllRefsResolve(t, generic, generic)
+
+	// Verify exact path and HTTP operation counts against live router.
+	router := buildLiveRouter(t, nil)
+	httpMethods := []string{"get", "post", "put", "patch", "delete"}
+	totalOps := 0
+
+	expectedPaths := map[string]bool{
+		"/health/live":                                  true,
+		"/health/ready":                                 true,
+		"/v1/events":                                    true,
+		"/v1/events/{event_id}":                         true,
+		"/v1/deliveries":                                true,
+		"/v1/deliveries/{delivery_id}":                  true,
+		"/v1/deliveries/{delivery_id}/attempts":         true,
+		"/v1/deliveries/{delivery_id}/retry":            true,
+		"/v1/organizations/{organization_id}/endpoints": true,
+		"/v1/organizations/{organization_id}/endpoints/{endpoint_id}":                                 true,
+		"/v1/organizations/{organization_id}/endpoints/{endpoint_id}/secret/rotate":                   true,
+		"/v1/organizations/{organization_id}/endpoints/{endpoint_id}/subscriptions":                   true,
+		"/v1/organizations/{organization_id}/endpoints/{endpoint_id}/subscriptions/{subscription_id}": true,
+		"/v1/organizations/{organization_id}/subscription":                                            true,
+		"/v1/organizations/{organization_id}/subscriptions":                                           true,
+		"/v1/organizations/{organization_id}/operations/overview":                                     true,
+		"/v1/organizations/{organization_id}/operations/endpoints":                                    true,
+	}
+
+	if len(doc.Paths) != len(expectedPaths) {
+		t.Fatalf("OpenAPI path count = %d, want %d", len(doc.Paths), len(expectedPaths))
+	}
+	for p := range expectedPaths {
+		if _, exists := doc.Paths[p]; !exists {
+			t.Fatalf("OpenAPI missing path %s", p)
+		}
+	}
+
+	for pathTemplate, pathItem := range doc.Paths {
+		if !expectedPaths[pathTemplate] {
+			t.Fatalf("OpenAPI contains phantom path %s", pathTemplate)
+		}
+		var specMethods []string
+		for _, m := range httpMethods {
+			rawOp, present := pathItem[m]
+			if !present {
+				continue
+			}
+			totalOps++
+			upper := strings.ToUpper(m)
+			specMethods = append(specMethods, upper)
+
+			opMap, ok := rawOp.(map[string]any)
+			if !ok {
+				t.Fatalf("%s %s operation is not a mapping", upper, pathTemplate)
+			}
+			verifyOperationMetadata(t, upper, pathTemplate, opMap)
+
+			// Probe live router for every declared /v1/ operation (unauthenticated -> 401, NOT 404 or 405).
+			concretePath := concretizePath(pathTemplate)
+			if strings.HasPrefix(pathTemplate, "/v1/") {
+				req := httptest.NewRequest(upper, concretePath, nil)
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, req)
+				if rec.Code != http.StatusUnauthorized {
+					t.Fatalf("live router %s %s returned %d without auth, want 401 (body=%s)",
+						upper, concretePath, rec.Code, rec.Body.String())
+				}
+				if rec.Header().Get("WWW-Authenticate") != "Bearer" {
+					t.Fatalf("live router %s %s missing WWW-Authenticate: Bearer", upper, concretePath)
+				}
+				if !strings.HasPrefix(rec.Header().Get("Content-Type"), "application/problem+json") {
+					t.Fatalf("live router %s %s content-type = %q, want application/problem+json",
+						upper, concretePath, rec.Header().Get("Content-Type"))
+				}
+			}
+		}
+
+		// Send an unsupported HTTP method (OPTIONS) to the live router and assert
+		// that the server's Allow header equals the EXACT set of methods in OpenAPI.
+		concretePath := concretizePath(pathTemplate)
+		req := httptest.NewRequest(http.MethodOptions, concretePath, nil)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("live router OPTIONS %s returned %d, want 405", concretePath, rec.Code)
+		}
+		serverAllow := parseAllowHeader(rec.Header().Get("Allow"))
+		slices.Sort(specMethods)
+		slices.Sort(serverAllow)
+		if !slices.Equal(specMethods, serverAllow) {
+			t.Fatalf("path %s methods mismatch: OpenAPI=%v, server Allow=%v",
+				pathTemplate, specMethods, serverAllow)
+		}
+	}
+
+	if totalOps != 24 {
+		t.Fatalf("total OpenAPI HTTP operations = %d, want 24", totalOps)
+	}
+
+	// Verify outbound webhook documentation headers match server constants.
+	verifyOutboundWebhookSpec(t, doc)
+
+	// Verify Go domain struct JSON tags match OpenAPI schema properties (zero drift).
+	verifySchemaFieldParity(t, doc.Components["schemas"])
+}
+
+func verifyOperationMetadata(t *testing.T, method, pathTemplate string, op map[string]any) {
+	t.Helper()
+	if id, _ := op["operationId"].(string); id == "" {
+		t.Fatalf("%s %s missing operationId", method, pathTemplate)
+	}
+	responses, ok := op["responses"].(map[string]any)
+	if !ok || len(responses) == 0 {
+		t.Fatalf("%s %s missing responses", method, pathTemplate)
+	}
+	if strings.HasPrefix(pathTemplate, "/health/") {
+		sec, ok := op["security"].([]any)
+		if !ok || len(sec) != 0 {
+			t.Fatalf("health route %s %s must declare security: []", method, pathTemplate)
+		}
+		return
+	}
+	sec, ok := op["security"].([]any)
+	if !ok || len(sec) == 0 {
+		t.Fatalf("authenticated route %s %s must declare BearerAuth security", method, pathTemplate)
+	}
+	rawScopes, ok := op["x-required-scopes"].([]any)
+	if !ok || len(rawScopes) == 0 {
+		t.Fatalf("authenticated route %s %s missing x-required-scopes", method, pathTemplate)
+	}
+	knownScopes := map[string]bool{
+		apikey.ScopeEventsWrite:     true,
+		apikey.ScopeEndpointsRead:   true,
+		apikey.ScopeEndpointsWrite:  true,
+		apikey.ScopeSecretsRotate:   true,
+		apikey.ScopeBillingRead:     true,
+		apikey.ScopeBillingWrite:    true,
+		apikey.ScopeDeliveriesRead:  true,
+		apikey.ScopeDeliveriesRetry: true,
+		apikey.ScopeOperationsRead:  true,
+	}
+	for _, s := range rawScopes {
+		name, _ := s.(string)
+		if !knownScopes[name] {
+			t.Fatalf("%s %s lists unrecognized scope %q", method, pathTemplate, name)
+		}
+	}
+}
+
+func verifyOutboundWebhookSpec(t *testing.T, doc openAPIDoc) {
+	t.Helper()
+	wh, ok := doc.Webhooks["webhookDelivery"]
+	if !ok {
+		t.Fatal("OpenAPI missing webhooks.webhookDelivery")
+	}
+	post, ok := wh["post"].(map[string]any)
+	if !ok {
+		t.Fatal("webhooks.webhookDelivery missing post operation")
+	}
+	rawParams, _ := post["parameters"].([]any)
+	seen := make(map[string]bool)
+	for _, item := range rawParams {
+		if m, ok := item.(map[string]any); ok {
+			if name, ok := m["name"].(string); ok {
+				seen[name] = true
+			}
+		}
+	}
+	for _, required := range []string{
+		signing.HeaderID,
+		signing.HeaderTimestamp,
+		signing.HeaderSignature,
+		webhook.HeaderDeliveryID,
+		webhook.HeaderEventID,
+		webhook.HeaderDispatchSequence,
+	} {
+		if !seen[required] {
+			t.Fatalf("webhooks.webhookDelivery missing required header parameter %q", required)
+		}
+	}
+}
+
+func verifySchemaFieldParity(t *testing.T, schemas map[string]any) {
+	t.Helper()
+	pairs := []struct {
+		schemaName string
+		goType     reflect.Type
+	}{
+		{"Endpoint", reflect.TypeOf(endpoint.Representation{})},
+		{"EndpointSubscription", reflect.TypeOf(subscription.Representation{})},
+		{"OrganizationSubscription", reflect.TypeOf(orgsubscription.Representation{})},
+		{"EventSummary", reflect.TypeOf(history.EventSummary{})},
+		{"EventDetail", reflect.TypeOf(history.EventDetail{})},
+		{"DeliverySummary", reflect.TypeOf(history.DeliverySummary{})},
+		{"DeliveryDetail", reflect.TypeOf(history.DeliveryDetail{})},
+		{"Attempt", reflect.TypeOf(history.Attempt{})},
+		{"EventDeliveryCounts", reflect.TypeOf(history.Counts{})},
+		{"IngestEventResponse", reflect.TypeOf(hookflow.IngestEventResult{})},
+		{"RetryDeliveryResponse", reflect.TypeOf(hookflow.RetryDeliveryResult{})},
+		{"OperationalOverview", reflect.TypeOf(hookflow.OperationalOverview{})},
+		{"OperationalEndpointHealth", reflect.TypeOf(hookflow.OperationalEndpointHealth{})},
+		{"OperationalEndpointHealthResponse", reflect.TypeOf(hookflow.OperationalEndpointHealthResponse{})},
+	}
+
+	for _, pair := range pairs {
+		schemaMap, ok := schemas[pair.schemaName].(map[string]any)
+		if !ok {
+			t.Fatalf("OpenAPI missing schema %q", pair.schemaName)
+		}
+		props, ok := schemaMap["properties"].(map[string]any)
+		if !ok {
+			t.Fatalf("OpenAPI schema %q missing properties", pair.schemaName)
+		}
+		wantFields := collectJSONTags(pair.goType)
+		gotFields := make([]string, 0, len(props))
+		for k := range props {
+			gotFields = append(gotFields, k)
+		}
+		slices.Sort(wantFields)
+		slices.Sort(gotFields)
+		if !slices.Equal(wantFields, gotFields) {
+			t.Fatalf("schema %q field mismatch:\n  Go tags: %v\n  OpenAPI: %v",
+				pair.schemaName, wantFields, gotFields)
+		}
+	}
+}
+
+func collectJSONTags(t reflect.Type) []string {
+	var fields []string
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		if !f.IsExported() {
+			continue
+		}
+		tag := f.Tag.Get("json")
+		if tag == "-" {
+			continue
+		}
+		if f.Anonymous && tag == "" {
+			fields = append(fields, collectJSONTags(f.Type)...)
+			continue
+		}
+		name, _, _ := strings.Cut(tag, ",")
+		if name == "" {
+			name = f.Name
+		}
+		fields = append(fields, name)
+	}
+	return fields
+}
+
+func assertAllRefsResolve(t *testing.T, root map[string]any, node any) {
+	t.Helper()
+	switch v := node.(type) {
+	case map[string]any:
+		if ref, ok := v["$ref"].(string); ok {
+			if !strings.HasPrefix(ref, "#/") {
+				t.Fatalf("non-local $ref %q not allowed", ref)
+			}
+			parts := strings.Split(strings.TrimPrefix(ref, "#/"), "/")
+			var cur any = root
+			for _, part := range parts {
+				m, ok := cur.(map[string]any)
+				if !ok {
+					t.Fatalf("unresolved $ref %q at segment %q", ref, part)
+				}
+				next, exists := m[part]
+				if !exists {
+					t.Fatalf("unresolved $ref %q (missing %q)", ref, part)
+				}
+				cur = next
+			}
+		}
+		for _, child := range v {
+			assertAllRefsResolve(t, root, child)
+		}
+	case []any:
+		for _, child := range v {
+			assertAllRefsResolve(t, root, child)
+		}
+	}
+}
+
+func concretizePath(template string) string {
+	replacer := strings.NewReplacer(
+		"{organization_id}", sampleUUID,
+		"{endpoint_id}", sampleUUID,
+		"{subscription_id}", sampleUUID,
+		"{event_id}", sampleUUID,
+		"{delivery_id}", sampleUUID,
+	)
+	return replacer.Replace(template)
+}
+
+func parseAllowHeader(value string) []string {
+	var methods []string
+	for _, part := range strings.Split(value, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			methods = append(methods, trimmed)
+		}
+	}
+	return methods
+}
+
+func TestServerSigningMatchesPublicWebhookSDK(t *testing.T) {
+	// Generate a 32-byte raw secret and encode in HookFlow's exact whsec_ format
+	// (matching internal/app/management/secrets.go).
+	rawCurrent := bytes.Repeat([]byte{0x42}, 32)
+	rawPrevious := bytes.Repeat([]byte{0x24}, 32)
+	whsecCurrent := webhook.SecretPrefix + base64.StdEncoding.EncodeToString(rawCurrent)
+	whsecPrevious := webhook.SecretPrefix + base64.StdEncoding.EncodeToString(rawPrevious)
+
+	deliveryID := "22222222-2222-4222-8222-222222222222"
+	eventID := "11111111-1111-4111-8111-111111111111"
+	body := []byte(`{"amount": 4200, "order_id": "ord_123"}`)
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+
+	// 1. Server signing -> Public SDK verification (current secret).
+	serverHeaders, err := signing.SignAt(deliveryID, rawCurrent, body, now)
+	if err != nil {
+		t.Fatalf("signing.SignAt: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/webhooks", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(signing.HeaderID, serverHeaders.ID)
+	req.Header.Set(signing.HeaderTimestamp, serverHeaders.Timestamp)
+	req.Header.Set(signing.HeaderSignature, serverHeaders.Signature)
+	req.Header.Set(webhook.HeaderDeliveryID, deliveryID)
+	req.Header.Set(webhook.HeaderEventID, eventID)
+	req.Header.Set(webhook.HeaderDispatchSequence, "1")
+
+	verifier, err := webhook.NewVerifier(
+		whsecCurrent,
+		webhook.WithPreviousSecrets(whsecPrevious),
+		webhook.WithClock(func() time.Time { return now }),
+	)
+	if err != nil {
+		t.Fatalf("webhook.NewVerifier: %v", err)
+	}
+	verified, err := verifier.VerifyRequest(req)
+	if err != nil {
+		t.Fatalf("SDK VerifyRequest rejected server-signed request: %v", err)
+	}
+	if verified.ID != deliveryID || !bytes.Equal(verified.Body, body) || verified.UntrustedEventID != eventID {
+		t.Fatalf("verified delivery mismatch: %+v", verified)
+	}
+
+	// 2. Server signing with previous secret -> Public SDK rotation verification.
+	prevSigned, err := signing.SignAt(deliveryID, rawPrevious, body, now)
+	if err != nil {
+		t.Fatalf("signing.SignAt previous: %v", err)
+	}
+	prevHeaders := make(http.Header)
+	prevHeaders.Set(signing.HeaderID, prevSigned.ID)
+	prevHeaders.Set(signing.HeaderTimestamp, prevSigned.Timestamp)
+	prevHeaders.Set(signing.HeaderSignature, prevSigned.Signature)
+	if _, err := verifier.Verify(prevHeaders, body); err != nil {
+		t.Fatalf("SDK rejected server-signed previous secret during rotation: %v", err)
+	}
+
+	// 3. Prove critical event identity rule: X-HookFlow-Event-Id is NOT covered
+	// by the server's HMAC canonical input (modifying it does not break HMAC).
+	spoofedHeaders := prevHeaders.Clone()
+	spoofedHeaders.Set(webhook.HeaderEventID, "99999999-9999-4999-8999-999999999999")
+	gotSpoofed, err := verifier.Verify(spoofedHeaders, body)
+	if err != nil {
+		t.Fatalf("unexpected error when unsigned correlation header changed: %v", err)
+	}
+	if gotSpoofed.UntrustedEventID != "99999999-9999-4999-8999-999999999999" {
+		t.Fatalf("UntrustedEventID = %q", gotSpoofed.UntrustedEventID)
+	}
+
+	// 4. Reverse direction: SDK Sign -> Server signing.VerifyWithTolerance.
+	sdkHeaders, err := webhook.Sign(deliveryID, whsecCurrent, body, now)
+	if err != nil {
+		t.Fatalf("webhook.Sign: %v", err)
+	}
+	if err := signing.VerifyWithTolerance(
+		rawCurrent,
+		sdkHeaders.Get(signing.HeaderID),
+		sdkHeaders.Get(signing.HeaderTimestamp),
+		body,
+		sdkHeaders.Get(signing.HeaderSignature),
+		now,
+		5*time.Minute,
+	); err != nil {
+		t.Fatalf("server rejected SDK-signed request: %v", err)
+	}
+}
+
+func TestPublicSDKAgainstRealServerHandlers(t *testing.T) {
+	healthySrv := httptest.NewServer(buildLiveRouter(t, nil))
+	t.Cleanup(healthySrv.Close)
+
+	fakeKey := strings.Repeat("a", 43)
+	client, err := hookflow.NewClient(healthySrv.URL, fakeKey)
+	if err != nil {
+		t.Fatalf("hookflow.NewClient: %v", err)
+	}
+
+	ctx := context.Background()
+	live, err := client.HealthLive(ctx)
+	if err != nil || live.Status != "ok" {
+		t.Fatalf("HealthLive against real handler: %v %+v", err, live)
+	}
+	ready, err := client.HealthReady(ctx)
+	if err != nil || ready.Status != "ready" {
+		t.Fatalf("HealthReady against real handler: %v %+v", err, ready)
+	}
+
+	// Unauthenticated / unknown key against real management.Handler -> RFC 9457 401.
+	_, err = client.IngestEvent(ctx, hookflow.IngestEventRequest{
+		IdempotencyKey: "contract-test-1",
+		EventType:      "order.created",
+		Payload:        map[string]any{"order_id": "ord_1"},
+	})
+	if !hookflow.IsUnauthorized(err) || !hookflow.HasErrorCode(err, "invalid_api_key") {
+		t.Fatalf("IngestEvent against real handler err = %v, want 401 invalid_api_key", err)
+	}
+	if strings.Contains(err.Error(), fakeKey) {
+		t.Fatal("SDK error leaked API key")
+	}
+
+	// Unhealthy DB -> HealthReady returns 503 APIError with code "unavailable".
+	unhealthySrv := httptest.NewServer(buildLiveRouter(t, errors.New("db down")))
+	t.Cleanup(unhealthySrv.Close)
+	unhealthyClient, err := hookflow.NewClient(unhealthySrv.URL, fakeKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = unhealthyClient.HealthReady(ctx)
+	apiErr, ok := hookflow.AsAPIError(err)
+	if !ok || apiErr.StatusCode != http.StatusServiceUnavailable || apiErr.Code != "unavailable" {
+		t.Fatalf("unhealthy HealthReady err = %#v", err)
+	}
+
+	// Double-check RFC 9457 JSON structure directly on an unknown /v1/ path.
+	rawReq, err := http.NewRequestWithContext(ctx, http.MethodGet, healthySrv.URL+"/v1/nonexistent", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(rawReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var prob map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&prob); err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusNotFound || prob["code"] != "not_found" {
+		t.Fatalf("unknown /v1/ route = %d %v, want 404 not_found", resp.StatusCode, prob)
+	}
+}

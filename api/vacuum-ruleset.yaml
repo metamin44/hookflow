@@ -1,0 +1,12 @@
+# Scoped Vacuum OpenAPI 3.1.0 ruleset for HookFlow.
+# Extends the full recommended OpenAPI specification ruleset and disables only
+# two stylistic checks that conflict with HookFlow's verified wire contract.
+extends: [[vacuum:oas, recommended]]
+
+rules:
+  # HookFlow's verified JSON API contract uses snake_case field names across
+  # all /v1/ payloads (for example event_id, endpoint_id, success_rate).
+  camel-case-properties: off
+  # Key schemas, headers, and secrets carry verified examples; redundant
+  # per-property synthetic examples are intentionally omitted.
+  oas3-missing-example: off

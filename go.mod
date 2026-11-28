@@ -5,7 +5,9 @@ go 1.27.4
 require (
 	github.com/golang-migrate/migrate/v4 v4.20.1
 	github.com/jackc/pgx/v5 v5.13.0
+	github.com/metamin44/hookflow/sdk/go v0.0.0-00010101000000-000000000000
 	github.com/rabbitmq/amqp091-go v1.17.0
+	go.yaml.in/yaml/v3 v3.0.6
 	golang.org/x/crypto v0.59.0
 )
 
@@ -18,3 +20,5 @@ require (
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
 )
+
+replace github.com/metamin44/hookflow/sdk/go => ./sdk/go

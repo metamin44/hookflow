@@ -7,10 +7,20 @@ HookFlow is a transactional-outbox webhook delivery system. Bundle 1 implements 
 ## Developer Experience (SDK, OpenAPI, Guides & Examples)
 
 - **End-to-End Developer Quickstart:** [docs/guides/quickstart.md](docs/guides/quickstart.md)
-- **Official Go SDK (zero external dependencies, Go 1.26+):** [sdk/go](sdk/go) (`github.com/metamin44/hookflow/sdk/go` and `github.com/metamin44/hookflow/sdk/go/webhook`)
+- **Official Go SDK (`v0.1.0`):** [sdk/go/README.md](sdk/go/README.md)
 - **OpenAPI 3.1.0 Specification:** [api/openapi.yaml](api/openapi.yaml)
 - **Webhook Signature Verification Guide:** [docs/guides/webhook-signature-verification.md](docs/guides/webhook-signature-verification.md)
 - **Runnable Go Webhook Receiver Example:** [examples/webhook-receiver](examples/webhook-receiver)
+
+### Go SDK (`v0.1.0`)
+
+The official HookFlow Go SDK (`github.com/metamin44/hookflow/sdk/go`) is a standalone, zero-dependency Go module (Go **1.26+**) providing a typed client for all HookFlow HTTP API routes and a Standard Webhooks v1 signature verifier (`github.com/metamin44/hookflow/sdk/go/webhook`).
+
+```bash
+go get github.com/metamin44/hookflow/sdk/go@v0.1.0
+```
+
+See [sdk/go/README.md](sdk/go/README.md) for client initialization and webhook verification examples, [docs/guides/quickstart.md](docs/guides/quickstart.md) for the end-to-end local walkthrough, and [docs/guides/webhook-signature-verification.md](docs/guides/webhook-signature-verification.md) for signing and rotation details.
 
 ## Prerequisites
 

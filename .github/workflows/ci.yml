@@ -45,6 +45,63 @@ jobs:
         run: go mod verify
       - name: Check module tidiness without modifying files
         run: go mod tidy -diff
+      - name: Verify standalone Go SDK (zero external dependencies)
+        run: |
+          set -euo pipefail
+          if grep -Eq '^[[:space:]]*require\b' sdk/go/go.mod; then
+            echo "sdk/go/go.mod must remain dependency-free (Go standard library only)"
+            exit 1
+          fi
+          (
+            cd sdk/go
+            go vet ./...
+            go build ./...
+            go test ./... -count=1
+            go mod verify
+            go mod tidy -diff
+          )
+      - name: Verify webhook receiver example module
+        run: |
+          set -euo pipefail
+          (
+            cd examples/webhook-receiver
+            go vet ./...
+            go build ./...
+            go test ./... -count=1
+            go mod verify
+            go mod tidy -diff
+          )
+
+  openapi:
+    name: OpenAPI 3.1.0 validation & contract parity
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Install verified Vacuum v0.43.0
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/vacuum_0.43.0_linux_x86_64.tar.gz"
+          curl -fsSL --retry 3 \
+            -o "$archive" \
+            "https://github.com/daveshanley/vacuum/releases/download/v0.43.0/vacuum_0.43.0_linux_x86_64.tar.gz"
+          printf '%s  %s\n' "dda7f381ad4429b0a788b888e646989554246c0116e93b7cf577b1ed1e8864c5" "$archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" vacuum
+          chmod +x "$RUNNER_TEMP/vacuum"
+          "$RUNNER_TEMP/vacuum" version
+      - name: Lint OpenAPI 3.1.0 specification
+        run: |
+          "$RUNNER_TEMP/vacuum" lint --details --no-style --fail-severity warn api/openapi.yaml
+      - name: Run OpenAPI and SDK contract parity tests
+        run: go test -v -count=1 ./test/contract/...
 
   security-lint:
     name: Security lint (blocking)
@@ -65,6 +122,18 @@ jobs:
         with:
           version: v2.15.0
           args: --config .golangci-security.yml
+      - name: Run blocking security linters on Go SDK
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: v2.15.0
+          working-directory: sdk/go
+          args: --config ../../.golangci-security.yml
+      - name: Run blocking security linters on webhook receiver example
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: v2.15.0
+          working-directory: examples/webhook-receiver
+          args: --config ../../.golangci-security.yml
 
   secrets:
     name: Secret detection (Gitleaks)
@@ -459,7 +528,11 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: go.sum
       - name: Race tests
-        run: go test -race ./... -count=1
+        run: |
+          set -euo pipefail
+          go test -race ./... -count=1
+          (cd sdk/go && go test -race ./... -count=1)
+          (cd examples/webhook-receiver && go test -race ./... -count=1)
 
   vulnerability:
     name: Go vulnerability scan
@@ -484,8 +557,10 @@ jobs:
           "$(go env GOPATH)/bin/govulncheck" -version
       - name: Scan source and required modules
         run: |
-          set -o pipefail
+          set -euo pipefail
           "$(go env GOPATH)/bin/govulncheck" -show=verbose ./... | tee "$RUNNER_TEMP/hookflow-govulncheck.txt"
+          (cd sdk/go && "$(go env GOPATH)/bin/govulncheck" -show=verbose ./...) | tee -a "$RUNNER_TEMP/hookflow-govulncheck.txt"
+          (cd examples/webhook-receiver && "$(go env GOPATH)/bin/govulncheck" -show=verbose ./...) | tee -a "$RUNNER_TEMP/hookflow-govulncheck.txt"
       - name: Publish vulnerability findings
         if: always()
         run: |

@@ -1,7 +1,9 @@
 package management
 
 import (
+	"maps"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -119,7 +121,8 @@ func decodeAttemptListQuery(values url.Values) (string, int, *HTTPError) {
 }
 
 func validateQueryKeys(values url.Values, allowed map[string]bool) *HTTPError {
-	for key, entries := range values {
+	for _, key := range slices.Sorted(maps.Keys(values)) {
+		entries := values[key]
 		if !allowed[key] {
 			return fieldRejection(key, "unknown_filter", "the filter is not supported by this route")
 		}

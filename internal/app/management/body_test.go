@@ -2,6 +2,9 @@ package management
 
 import (
 	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -23,13 +26,15 @@ func TestDecodeObject(t *testing.T) {
 		status int
 		code   string
 	}{
-		"empty":     {"", 400, "invalid_body"},
-		"array":     {`[]`, 400, "invalid_body"},
-		"string":    {`"x"`, 400, "invalid_body"},
-		"null":      {`null`, 400, "invalid_body"},
-		"malformed": {`{"name":}`, 400, "invalid_body"},
-		"trailing":  {`{"name":"a"} extra`, 400, "invalid_body"},
-		"too large": {`{"name":"` + strings.Repeat("a", maxBodyBytes) + `"}`, 413, "payload_too_large"},
+		"empty":                {"", 400, "invalid_body"},
+		"array":                {`[]`, 400, "invalid_body"},
+		"string":               {`"x"`, 400, "invalid_body"},
+		"null":                 {`null`, 400, "invalid_body"},
+		"malformed":            {`{"name":}`, 400, "invalid_body"},
+		"trailing":             {`{"name":"a"} extra`, 400, "invalid_body"},
+		"duplicate top key":    {`{"name":"a","name":"b"}`, 400, "duplicate_json_key"},
+		"duplicate nested key": {`{"name":"a","http_headers":{"X-A":"1","X-A":"2"}}`, 400, "duplicate_json_key"},
+		"too large":            {`{"name":"` + strings.Repeat("a", maxBodyBytes) + `"}`, 413, "payload_too_large"},
 	}
 	for name, testCase := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -91,6 +96,7 @@ func TestDecodeCreateRejectsFields(t *testing.T) {
 		"headers not object": `{"name":"a","url":"https://example.test/h","http_headers":[]}`,
 		"headers null":       `{"name":"a","url":"https://example.test/h","http_headers":null}`,
 		"header non-string":  `{"name":"a","url":"https://example.test/h","http_headers":{"x":1}}`,
+		"header value null":  `{"name":"a","url":"https://example.test/h","http_headers":{"x":null}}`,
 	}
 	for name, body := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -159,4 +165,71 @@ func mustDecode(t *testing.T, body string) map[string]json.RawMessage {
 		t.Fatalf("decodeObject(%s) = %v", body, appErr)
 	}
 	return document
+}
+
+func TestDecodeDeterministicErrorOrdering(t *testing.T) {
+	createDoc := mustDecode(t, `{"zeta":"1","alpha":"2","name":"a","url":"https://example.test/h"}`)
+	patchDoc := mustDecode(t, `{"zeta":"1","alpha":"2"}`)
+	orgSubDoc := mustDecode(t, `{"zeta":"1","alpha":"2","plan":"pro","status":"active"}`)
+	eventTypeDoc := mustDecode(t, `{"zeta":"1","alpha":"2","event_type":"order.created"}`)
+
+	for range 32 {
+		if _, err := decodeCreate(createDoc); err == nil || err.Field != "alpha" {
+			t.Fatalf("decodeCreate deterministic field = %v, want alpha", err)
+		}
+		if _, err := decodePatch(patchDoc); err == nil || err.Field != "alpha" {
+			t.Fatalf("decodePatch deterministic field = %v, want alpha", err)
+		}
+		if _, err := decodeOrganizationSubscription(orgSubDoc); err == nil || err.Field != "alpha" {
+			t.Fatalf("decodeOrganizationSubscription deterministic field = %v, want alpha", err)
+		}
+		if _, err := decodeEventType(eventTypeDoc); err == nil || err.Field != "alpha" {
+			t.Fatalf("decodeEventType deterministic field = %v, want alpha", err)
+		}
+	}
+}
+
+func TestSameTenantRequiresCanonicalLowercaseUUIDs(t *testing.T) {
+	handler := &Handler{logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	orgID := "0190f5b0-0000-7000-8000-00000000000a"
+	endpointID := "0190f5b0-0000-7000-8000-00000000000b"
+	subscriptionID := "0190f5b0-0000-7000-8000-00000000000c"
+	identity := Identity{OrganizationID: orgID}
+
+	// Canonical lowercase IDs succeed.
+	req := httptest.NewRequest(http.MethodGet, "/v1/organizations/"+orgID, nil)
+	req.SetPathValue("organization_id", orgID)
+	req.SetPathValue("endpoint_id", endpointID)
+	req.SetPathValue("subscription_id", subscriptionID)
+	rec := httptest.NewRecorder()
+	if !handler.sameTenant(rec, req, identity) {
+		t.Fatalf("canonical lowercase UUIDs rejected with status %d", rec.Code)
+	}
+
+	// Uppercase organization_id, endpoint_id, or subscription_id must uniformly return 404.
+	cases := []struct {
+		name            string
+		orgVal          string
+		endpointVal     string
+		subscriptionVal string
+	}{
+		{"uppercase org", strings.ToUpper(orgID), endpointID, subscriptionID},
+		{"uppercase endpoint", orgID, strings.ToUpper(endpointID), subscriptionID},
+		{"uppercase subscription", orgID, endpointID, strings.ToUpper(subscriptionID)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, "/v1/organizations/"+tc.orgVal, nil)
+			r.SetPathValue("organization_id", tc.orgVal)
+			r.SetPathValue("endpoint_id", tc.endpointVal)
+			r.SetPathValue("subscription_id", tc.subscriptionVal)
+			w := httptest.NewRecorder()
+			if handler.sameTenant(w, r, identity) {
+				t.Fatalf("sameTenant accepted %s", tc.name)
+			}
+			if w.Code != http.StatusNotFound {
+				t.Fatalf("status = %d, want 404", w.Code)
+			}
+		})
+	}
 }

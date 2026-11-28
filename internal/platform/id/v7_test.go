@@ -10,6 +10,7 @@ import (
 func TestNewV7ShapeAndUniqueness(t *testing.T) {
 	before := time.Now().UnixMilli()
 	seen := make(map[string]struct{}, 256)
+	seenRandA := make(map[string]struct{}, 256)
 	for range 256 {
 		value, err := NewV7()
 		if err != nil {
@@ -28,6 +29,7 @@ func TestNewV7ShapeAndUniqueness(t *testing.T) {
 			t.Fatalf("duplicate UUIDv7 %q", value)
 		}
 		seen[value] = struct{}{}
+		seenRandA[value[15:18]] = struct{}{}
 		timestamp, err := strconv.ParseUint(value[:8]+value[9:13], 16, 48)
 		if err != nil {
 			t.Fatalf("parse UUIDv7 timestamp: %v", err)
@@ -36,5 +38,8 @@ func TestNewV7ShapeAndUniqueness(t *testing.T) {
 		if int64(timestamp) < before || int64(timestamp) > after {
 			t.Fatalf("UUIDv7 timestamp %d outside [%d,%d]", timestamp, before, after)
 		}
+	}
+	if len(seenRandA) < 128 {
+		t.Fatalf("UUIDv7 rand_a distinct values = %d across 256 samples, want >= 128 (12-bit CSPRNG entropy must not be zeroed)", len(seenRandA))
 	}
 }

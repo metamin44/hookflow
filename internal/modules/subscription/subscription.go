@@ -10,6 +10,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/metamin44/hookflow/internal/shared/eventtype"
 )
 
 // Errors returned by the repository.
@@ -19,22 +21,12 @@ var (
 )
 
 // MaxEventTypeLength is the approved routing-key bound.
-const MaxEventTypeLength = 160
+const MaxEventTypeLength = eventtype.MaxLength
 
 // ValidateEventType accepts only exact lowercase routing keys. No wildcard,
 // glob or prefix syntax is representable.
 func ValidateEventType(eventType string) bool {
-	if len(eventType) == 0 || len(eventType) > MaxEventTypeLength {
-		return false
-	}
-	for i := 0; i < len(eventType); i++ {
-		b := eventType[i]
-		if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-' {
-			continue
-		}
-		return false
-	}
-	return true
+	return eventtype.Valid(eventType)
 }
 
 // Record is one endpoint_subscriptions row.

@@ -5,8 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
+	"slices"
 	"time"
+
+	"github.com/metamin44/hookflow/internal/platform/jcs"
 )
 
 // maxBodyBytes bounds every Phase 6 management document.
@@ -73,6 +77,12 @@ func decodeObject(w http.ResponseWriter, r *http.Request) (map[string]json.RawMe
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return nil, badRequest("invalid_body", "request body must be a JSON object")
 	}
+	if err := jcs.ValidateStructure(trimmed); err != nil {
+		if errors.Is(err, jcs.ErrDuplicateName) {
+			return nil, badRequest("duplicate_json_key", "request body must not contain duplicate JSON object keys")
+		}
+		return nil, badRequest("invalid_body", "request body must be a JSON object")
+	}
 	var document map[string]json.RawMessage
 	if err := json.Unmarshal(trimmed, &document); err != nil {
 		return nil, badRequest("invalid_body", "request body must be a JSON object")
@@ -82,7 +92,8 @@ func decodeObject(w http.ResponseWriter, r *http.Request) (map[string]json.RawMe
 
 func decodeCreate(document map[string]json.RawMessage) (createDocument, *HTTPError) {
 	var decoded createDocument
-	for key, raw := range document {
+	for _, key := range slices.Sorted(maps.Keys(document)) {
+		raw := document[key]
 		if _, forbidden := forbiddenFields[key]; forbidden {
 			return createDocument{}, forbiddenField(key)
 		}
@@ -133,7 +144,8 @@ func decodeCreate(document map[string]json.RawMessage) (createDocument, *HTTPErr
 
 func decodePatch(document map[string]json.RawMessage) (patchDocument, *HTTPError) {
 	var decoded patchDocument
-	for key, raw := range document {
+	for _, key := range slices.Sorted(maps.Keys(document)) {
+		raw := document[key]
 		if _, forbidden := forbiddenFields[key]; forbidden {
 			return patchDocument{}, forbiddenField(key)
 		}
@@ -192,7 +204,8 @@ type subscriptionDocument struct {
 
 func decodeOrganizationSubscription(document map[string]json.RawMessage) (subscriptionDocument, *HTTPError) {
 	var decoded subscriptionDocument
-	for key, raw := range document {
+	for _, key := range slices.Sorted(maps.Keys(document)) {
+		raw := document[key]
 		if _, forbidden := forbiddenFields[key]; forbidden || key == "canceled_at" {
 			return subscriptionDocument{}, forbiddenField(key)
 		}
@@ -291,7 +304,11 @@ func decodeHeaders(raw json.RawMessage) (map[string]string, *HTTPError) {
 		return nil, fieldRejection("http_headers", "invalid_headers", "http_headers must be an object of string values")
 	}
 	headers := make(map[string]string, len(fields))
-	for name, value := range fields {
+	for _, name := range slices.Sorted(maps.Keys(fields)) {
+		value := fields[name]
+		if bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+			return nil, fieldRejection("http_headers", "invalid_headers", "http_headers values must be strings")
+		}
 		var text string
 		if err := json.Unmarshal(value, &text); err != nil {
 			return nil, fieldRejection("http_headers", "invalid_headers", "http_headers values must be strings")

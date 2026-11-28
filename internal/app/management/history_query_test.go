@@ -143,3 +143,16 @@ func TestCanonicalUUID(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateQueryKeysDeterministicOrdering(t *testing.T) {
+	values := url.Values{
+		"zeta":  {"1"},
+		"alpha": {"2"},
+	}
+	for range 32 {
+		appErr := validateQueryKeys(values, eventFilterKeys)
+		if appErr == nil || appErr.Code != "unknown_filter" || appErr.Field != "alpha" {
+			t.Fatalf("validateQueryKeys = %v, want deterministic field alpha", appErr)
+		}
+	}
+}

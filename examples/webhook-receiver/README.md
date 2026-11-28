@@ -7,10 +7,19 @@ A runnable Go HTTP receiver demonstrating secure HookFlow webhook signature veri
 - Reading `HOOKFLOW_WEBHOOK_SECRET` (and optional `HOOKFLOW_WEBHOOK_PREVIOUS_SECRET` during key rotation) from environment variables without ever logging secret values or raw payloads.
 - Enforcing a bounded request-body size limit (default `1 MiB`) before reading or parsing the body.
 - Verifying HookFlow's Standard Webhooks v1 HMAC-SHA256 signature and 5-minute timestamp replay window over the **exact raw HTTP body bytes** before decoding JSON.
-- Delivery-level deduplication keyed strictly on the cryptographically signed `webhook-id` header (`Delivery.ID`), never trusting the unsigned `X-HookFlow-Event-Id` header.
+- Delivery-level deduplication keyed strictly on the cryptographically signed `webhook-id` header (`Delivery.ID`), never trusting the unsigned `X-HookFlow-Event-Id` header. The demo deduplicator uses a 3-state in-flight/completed guard so failed handlers (`500`) remain retryable and concurrent duplicates return retryable `503 Service Unavailable` rather than silently dropping deliveries.
 - Hardened `http.Server` timeouts and graceful shutdown on `SIGINT`/`SIGTERM`.
 
-> **Demo-Only Deduplication Warning:** The in-memory deduplication map in `main.go` is strictly for local demonstrations. It loses state on process restarts and is not shared across replicas. Production receivers **must** persist processed delivery IDs (and application-owned event IDs from inside the signed JSON payload) in durable shared storage such as PostgreSQL (`UNIQUE` constraint) or Redis.
+> **Demo-Only Deduplication Warning:** The in-memory deduplication map in `main.go` is strictly for local demonstrations. It loses state on process restarts and is not shared across replicas. Production receivers **must** persist processed delivery IDs (and application-owned event IDs from inside the signed JSON payload) inside the same database transaction as business writes — for example, in PostgreSQL:
+>
+> ```sql
+> CREATE TABLE processed_webhook_deliveries (
+>     delivery_id uuid PRIMARY KEY,
+>     processed_at timestamptz NOT NULL DEFAULT now()
+> );
+> -- Inside one transaction: INSERT ... ON CONFLICT DO NOTHING RETURNING delivery_id;
+> -- If 1 row returned, apply business writes and commit; on error, roll back so HookFlow retries cleanly.
+> ```
 
 ## Configuration
 

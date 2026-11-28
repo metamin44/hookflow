@@ -6,10 +6,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd -P)"
 ENV_FILE="$ROOT/.env"
 COMPOSE_FILE="$ROOT/compose.yaml"
-# Keep this relative: golang-migrate prepends file:// to -path, and an absolute
-# Windows drive path would be parsed as a URL host with an invalid port.
 MIGRATIONS_REL="db/migrations"
-MIGRATE_VERSION="v4.20.1"
 
 die() {
   printf 'error: %s\n' "$*" >&2
@@ -26,8 +23,8 @@ Commands:
   down all    Roll back all applied migrations
   version     Show the current migration version and dirty state
 
-The runner is pinned to golang-migrate v4.20.1 and is executed with:
-  go run -tags postgres github.com/golang-migrate/migrate/v4/cmd/migrate@v4.20.1
+Executes HookFlow's first-party migrator (`go run ./cmd/migrate`) against
+db/migrations using the PostgreSQL settings from .env.
 
 No force command is exposed. A dirty database is preserved for inspection.
 EOF
@@ -92,18 +89,11 @@ assert_not_dirty() {
 }
 
 run_migrate_command() {
-  local dsn
-  dsn="postgres://${HOOKFLOW_DB_USER}@${HOOKFLOW_DB_HOST}:${HOOKFLOW_DB_PORT}/${HOOKFLOW_DB_NAME}?sslmode=${HOOKFLOW_DB_SSLMODE}"
-  export PGPASSWORD="$HOOKFLOW_DB_PASSWORD"
-  export GOTOOLCHAIN=local
-
   (
     cd "$ROOT"
-    exec go run -tags postgres \
-      "github.com/golang-migrate/migrate/v4/cmd/migrate@${MIGRATE_VERSION}" \
-      -path "$MIGRATIONS_REL" \
-      -database "$dsn" \
-      "$@"
+    # Toolchain resolution follows the repository's go.mod directive; do not
+    # pin GOTOOLCHAIN here or a host with an older bundled toolchain fails.
+    exec go run ./cmd/migrate -path "$MIGRATIONS_REL" "$@"
   )
 }
 
@@ -121,13 +111,44 @@ cmd_up() {
   run_migrate up
 }
 
+applied_down_count() {
+  local version="$1"
+  local count=0
+  local file base num
+  for file in "$ROOT/$MIGRATIONS_REL"/*.down.sql; do
+    [ -f "$file" ] || continue
+    base="${file##*/}"
+    num="${base%%_*}"
+    num=$((10#$num))
+    if [ "$num" -le "$version" ]; then
+      count=$((count + 1))
+    fi
+  done
+  printf '%d\n' "$count"
+}
+
 cmd_down() {
   [ $# -eq 1 ] || die "down requires either a positive integer N or 'all'"
   local target="$1"
   if [ "$target" = "all" ]; then
     assert_not_dirty
-    printf 'Applying all down migrations; application tables will be removed, but the persistent volume is not deleted.\n' >&2
-    printf 'y\n' | run_migrate down
+    local output current count
+    output="$(run_migrate_command version)" || die "could not determine current migration version"
+    if printf '%s\n' "$output" | grep -q 'No migration has been applied'; then
+      printf 'No migration has been applied.\n'
+      return 0
+    fi
+    current="$(printf '%s\n' "$output" | awk '/^version:/ { print $2 }')"
+    case "$current" in
+      ''|*[!0-9]*) die "unexpected migration version output: $output" ;;
+    esac
+    count="$(applied_down_count "$current")"
+    if [ "$count" -eq 0 ]; then
+      printf 'No migrations to roll back.\n'
+      return 0
+    fi
+    printf 'Applying all %d down migrations; application tables will be removed, but the persistent volume is not deleted.\n' "$count" >&2
+    run_migrate down "$count"
     return 0
   fi
   case "$target" in
@@ -141,21 +162,7 @@ cmd_down() {
 
 cmd_version() {
   [ $# -eq 0 ] || die "version takes no arguments"
-  local output rc
-  set +e
-  output="$(run_migrate_command version 2>&1)"
-  rc=$?
-  set -e
-  if [ "$rc" -eq 0 ]; then
-    printf '%s\n' "$output"
-    return 0
-  fi
-  if printf '%s' "$output" | grep -q 'no migration'; then
-    printf 'No migration has been applied.\n'
-    return 0
-  fi
-  printf '%s\n' "$output" >&2
-  die "version command failed; the database was preserved for inspection"
+  run_migrate version
 }
 
 main() {

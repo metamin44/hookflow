@@ -173,7 +173,7 @@ cmd_reset() {
 
   compose up -d postgres
   wait_healthy
-  printf 'PostgreSQL was recreated with an empty database; RabbitMQ was left running. Run scripts/migrate.sh up.\n'
+  printf 'PostgreSQL was recreated with an empty database; RabbitMQ was left running. Run "go run ./cmd/migrate up" (or scripts/migrate.sh up).\n'
 }
 
 main() {

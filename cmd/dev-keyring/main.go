@@ -1,5 +1,5 @@
 // Command dev-keyring provisions and validates the development-only File KEK
-// keyring used by cmd/worker in development.
+// keyring used by cmd/api and cmd/worker in development.
 //
 // It is a developer setup tool, not a runtime component:
 //   - generate only when no keyring exists (O_EXCL, never overwrite);

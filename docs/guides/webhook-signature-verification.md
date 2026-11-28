@@ -150,7 +150,7 @@ func newWebhookHandler() (http.HandlerFunc, error) {
 
 ### Option B: Standalone Go Standard Library Implementation
 
-If you cannot import `sdk/go/webhook`, implement the exact sequence below:
+If you cannot import `sdk/go/webhook`, implement the exact sequence below. Validate `webhook-id` (canonical lowercase UUID), `webhook-timestamp` (strict unpadded non-negative ASCII integer), and `webhook-signature` (single `v1,<base64>` signature) per Step 3, and compare timestamps with overflow-safe integer arithmetic (avoiding `time.Duration` overflow on extreme timestamps):
 
 ```go
 func verifyHookFlowWebhook(secret string, headers http.Header, rawBody []byte, now time.Time) error {
@@ -165,13 +165,22 @@ func verifyHookFlowWebhook(secret string, headers http.Header, rawBody []byte, n
 	id := headers.Get("webhook-id")
 	ts := headers.Get("webhook-timestamp")
 	sigHeader := headers.Get("webhook-signature")
-	if id == "" || ts == "" || !strings.HasPrefix(sigHeader, "v1,") || strings.Count(sigHeader, ",") != 1 {
+	if !isCanonicalLowercaseUUID(id) || !isStrictUnixDecimal(ts) ||
+		!strings.HasPrefix(sigHeader, "v1,") || strings.Count(sigHeader, ",") != 1 {
 		return errors.New("missing or malformed webhook headers")
 	}
 
 	decodedSig, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(sigHeader, "v1,"))
 	if err != nil || len(decodedSig) != sha256.Size {
 		return errors.New("malformed signature")
+	}
+
+	seconds, err := strconv.ParseInt(ts, 10, 64)
+	if err != nil || seconds < 0 {
+		return errors.New("invalid timestamp")
+	}
+	if !withinTolerance(now, seconds, 5*time.Minute) {
+		return errors.New("timestamp outside 5-minute tolerance")
 	}
 
 	mac := hmac.New(sha256.New, key)
@@ -183,19 +192,38 @@ func verifyHookFlowWebhook(secret string, headers http.Header, rawBody []byte, n
 	if !hmac.Equal(decodedSig, mac.Sum(nil)) {
 		return errors.New("signature mismatch")
 	}
-
-	seconds, err := strconv.ParseInt(ts, 10, 64)
-	if err != nil || seconds < 0 {
-		return errors.New("invalid timestamp")
-	}
-	delta := now.Sub(time.Unix(seconds, 0))
-	if delta < 0 {
-		delta = -delta
-	}
-	if delta > 5*time.Minute {
-		return errors.New("timestamp outside 5-minute tolerance")
-	}
 	return nil
+}
+
+// withinTolerance checks |now - Unix(signedSec, 0)| <= tolerance without
+// int64 time.Duration overflow (now.Sub overflows beyond ~292 years).
+func withinTolerance(now time.Time, signedSec int64, tolerance time.Duration) bool {
+	if tolerance <= 0 {
+		return false
+	}
+	nowUTC := now.UTC()
+	nowSec := nowUTC.Unix()
+	nowNano := int64(nowUTC.Nanosecond())
+	tolSec := int64(tolerance / time.Second)
+	tolNano := int64(tolerance % time.Second)
+
+	if signedSec >= nowSec {
+		if nowNano > 0 {
+			if signedSec == nowSec {
+				return true
+			}
+			secDiff := signedSec - nowSec - 1
+			nanoDiff := int64(time.Second) - nowNano
+			return secDiff < tolSec || (secDiff == tolSec && nanoDiff <= tolNano)
+		}
+		return signedSec-nowSec <= tolSec
+	}
+	// signedSec < nowSec: exact difference is (nowSec - signedSec)s + nowNano ns.
+	if nowSec > math.MaxInt64+signedSec {
+		return false
+	}
+	secDiff := nowSec - signedSec
+	return secDiff < tolSec || (secDiff == tolSec && nowNano <= tolNano)
 }
 ```
 
@@ -213,9 +241,27 @@ Understanding which headers are signed is critical for safe idempotency:
    - Calling `POST /v1/deliveries/{delivery_id}/retry` creates a **new** delivery generation (`generation >= 2`) with a **new `webhook-id`**.
    - **`X-HookFlow-Event-Id` is NOT part of HookFlow's HMAC canonical input.** Verifying the HMAC does **not** prove `X-HookFlow-Event-Id` was unmodified in transit. Treat `X-HookFlow-Event-Id` strictly as an untrusted correlation header (for example, debug logging).
    - For security-sensitive business deduplication across manual delivery generations, embed an **application-owned event identifier** (such as `"app_event_id"` or `"order_id"` + `"event_version"`) inside the **signed JSON payload** when ingesting the event.
-3. **Durable Storage in Production:**
+3. **Durable Storage in Production (Transactional Deduplication):**
    - Never rely on an in-memory map in production — process restarts and horizontal scaling will drop deduplication state.
-   - Store processed `webhook-id` (and signed payload business IDs) in durable shared storage such as PostgreSQL with a `UNIQUE` constraint inside the same transaction as your side effects, or Redis with appropriate persistence/TTL.
+   - Never mark a delivery as processed **before** your business side effects commit; otherwise a transient handler failure (`500`) causes subsequent HookFlow retries to be falsely treated as duplicates and permanently dropped.
+   - Store processed `webhook-id` (and signed payload business IDs) inside the **same PostgreSQL transaction** as your business writes:
+
+```sql
+CREATE TABLE processed_webhook_deliveries (
+    delivery_id uuid PRIMARY KEY,
+    processed_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- Inside one database transaction per verified webhook:
+INSERT INTO processed_webhook_deliveries (delivery_id)
+VALUES ($1)
+ON CONFLICT (delivery_id) DO NOTHING
+RETURNING delivery_id;
+-- If 0 rows returned: already processed -> commit and return 200 OK.
+-- If 1 row returned: apply business state updates in the same transaction,
+-- then commit and return 200 OK. Any failure rolls back both writes so
+-- HookFlow's retry processes cleanly.
+```
 
 ---
 
@@ -242,7 +288,7 @@ Follow this zero-downtime rotation procedure:
 | Receiver HTTP Response | HookFlow Worker Classification |
 | :--- | :--- |
 | `200`–`299` | **Succeeded** — delivery complete. Return `2xx` promptly (ideally after verifying and durably enqueueing work). |
-| `408`, `429`, `500`–`599` | **Retryable failure** — scheduled on the deterministic jittered retry ladder (`10s, 30s, 2m, 5m, 15m, 1h, 4h, 12h`, up to 8 attempts). On `429`, HookFlow honors valid `Retry-After` headers capped at 1 hour. |
+| `408`, `429`, `500`–`599` | **Retryable failure** — scheduled on the deterministic jittered retry ladder (up to **8 total attempts** = 1 initial attempt + up to 7 automatic retries; ladder base delays `10s, 30s, 2m, 5m, 15m, 1h, 4h`, capped by the `12h` retry horizon). On `429`, HookFlow honors valid `Retry-After` headers capped at 1 hour. |
 | `300`–`399` | **Terminal failure** — redirects are never followed. |
 | Other `400`–`499` (e.g., `400`, `401`, `403`, `404`, `413`) | **Terminal failure** — will not be automatically retried (can be manually retried via `POST /v1/deliveries/{id}/retry` once fixed). |
 

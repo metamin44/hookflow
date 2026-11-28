@@ -12,6 +12,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -158,18 +159,50 @@ func VerifyWithTolerance(secret []byte, deliveryID, timestamp string, body []byt
 	if err := Verify(secret, deliveryID, timestamp, body, header); err != nil {
 		return err
 	}
+	if tolerance <= 0 {
+		return fmt.Errorf("%w: tolerance must be positive", ErrInvalidTimestamp)
+	}
 	seconds, err := strconv.ParseInt(timestamp, 10, 64)
-	if err != nil {
+	if err != nil || seconds < 0 {
 		return ErrInvalidTimestamp
 	}
-	delta := now.Sub(time.Unix(seconds, 0))
-	if delta < 0 {
-		delta = -delta
-	}
-	if delta > tolerance {
+	if !withinTolerance(now, seconds, tolerance) {
 		return fmt.Errorf("%w: timestamp outside tolerance", ErrInvalidTimestamp)
 	}
 	return nil
+}
+
+// withinTolerance reports whether seconds (Unix UTC seconds) is within
+// symmetric tolerance of now without signed time.Duration negation overflow
+// or time.Unix internal-seconds wraparound.
+func withinTolerance(now time.Time, seconds int64, tolerance time.Duration) bool {
+	if tolerance <= 0 {
+		return false
+	}
+	nowSec := now.Unix()
+	nowNsec := int64(now.Nanosecond())
+	tolSec := int64(tolerance / time.Second)
+	tolNsec := int64(tolerance % time.Second)
+
+	if seconds <= nowSec {
+		if nowNsec > tolNsec {
+			if tolSec == 0 {
+				return false
+			}
+			tolSec--
+		}
+		if nowSec < math.MinInt64+tolSec {
+			return true
+		}
+		return seconds >= nowSec-tolSec
+	}
+	if nowNsec+tolNsec >= int64(time.Second) {
+		tolSec++
+	}
+	if nowSec > math.MaxInt64-tolSec {
+		return true
+	}
+	return seconds <= nowSec+tolSec
 }
 
 func validateTimestamp(timestamp string) error {
@@ -180,6 +213,10 @@ func validateTimestamp(timestamp string) error {
 		if timestamp[i] < '0' || timestamp[i] > '9' {
 			return ErrInvalidTimestamp
 		}
+	}
+	seconds, err := strconv.ParseInt(timestamp, 10, 64)
+	if err != nil || seconds < 0 {
+		return ErrInvalidTimestamp
 	}
 	return nil
 }

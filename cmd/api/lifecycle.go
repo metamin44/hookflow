@@ -87,7 +87,7 @@ func defaultManagementRoutes(p pool, security config.DeliverySecurity, limits co
 	if !ok {
 		return nil, errors.New("management routes require the PostgreSQL pool")
 	}
-	provider, err := kek.NewFileProvider(security.KeyringPath, security.CurrentKID, kek.FileOptions{})
+	provider, err := kek.NewFileProvider(security.KeyringPath, security.CurrentKID, kek.FileOptions{AllowedKIDs: security.AllowedKIDs})
 	if err != nil {
 		return nil, fmt.Errorf("initialize secret provider: %w", err)
 	}

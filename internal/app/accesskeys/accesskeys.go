@@ -33,6 +33,7 @@ var (
 	ErrNameConflict          = errors.New("an active api key with this name already exists")
 	ErrPrefixCollision       = errors.New("api key prefix collision; retry the command")
 	ErrInvalidName           = errors.New("api key name must be 1 to 80 characters without control characters")
+	ErrInvalidScope          = apikey.ErrInvalidScope
 )
 
 // Database is the pool surface the operator service needs.
@@ -71,6 +72,10 @@ func (s *Service) Create(ctx context.Context, organizationID, name string, scope
 	if !validName(name) {
 		return "", apikey.Metadata{}, ErrInvalidName
 	}
+	parsedScopes, err := apikey.ParseStrict(scopes)
+	if err != nil {
+		return "", apikey.Metadata{}, err
+	}
 	token, prefix, err := apikey.Generate(s.random)
 	if err != nil {
 		return "", apikey.Metadata{}, err
@@ -83,7 +88,7 @@ func (s *Service) Create(ctx context.Context, organizationID, name string, scope
 	if err != nil {
 		return "", apikey.Metadata{}, err
 	}
-	granted := apikey.Parse(scopes).CanonicalStrings()
+	granted := parsedScopes.CanonicalStrings()
 	record := apikey.Record{
 		ID:             keyID,
 		OrganizationID: organizationID,

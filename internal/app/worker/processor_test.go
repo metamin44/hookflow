@@ -688,3 +688,58 @@ func TestNewRuntimeRefusesModesThatCannotConsume(t *testing.T) {
 		})
 	}
 }
+
+type countingProvider struct {
+	base    kek.Provider
+	unwraps int
+}
+
+func (p *countingProvider) Wrap(ctx context.Context, dek []byte, c kek.Context) (kek.Wrapped, error) {
+	return p.base.Wrap(ctx, dek, c)
+}
+
+func (p *countingProvider) Unwrap(ctx context.Context, w kek.Wrapped, c kek.Context) ([]byte, error) {
+	p.unwraps++
+	return p.base.Unwrap(ctx, w, c)
+}
+
+func (p *countingProvider) CurrentKID() string { return p.base.CurrentKID() }
+
+func TestProcessDisallowedKIDTerminalizesWithoutProviderUnwrap(t *testing.T) {
+	t.Parallel()
+
+	multiKeyProvider, err := kek.NewMemoryProvider("kek-2", map[string][]byte{
+		"kek-1": bytes.Repeat([]byte{0x11}, secrets.DEKSize),
+		"kek-2": bytes.Repeat([]byte{0x22}, secrets.DEKSize),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Envelope is validly wrapped under kek-2, which IS present in the provider,
+	// but the active security policy only allows kek-1 (kek-2 retired/disallowed).
+	preparation := encryptedPreparation(t, multiKeyProvider, testWebhookSecret, secrets.ProviderLocalFile)
+	counted := &countingProvider{base: multiKeyProvider}
+	store := acquiredStore(preparation)
+	store.preHTTP = delivery.PreHTTPFailureResult{Applied: true, AckEligible: true, Reason: delivery.ReasonSecretInvalid}
+	executor := &fakeExecutor{}
+	security := testSignedSecurity()
+	security.CurrentKID = "kek-1"
+	security.AllowedKIDs = []string{"kek-1"}
+
+	runtime, metrics := newTestRuntimeAndMetrics(t, testWorkerConfig(), security, counted, store, executor)
+	decision := runtime.Process(context.Background(), testHandle(t))
+	if decision.Action != disposition.ActionAck {
+		t.Fatalf("decision = %+v, want ActionAck", decision)
+	}
+	if counted.unwraps != 0 {
+		t.Fatalf("provider.Unwrap called %d times for disallowed kid, want 0", counted.unwraps)
+	}
+	if executor.calls != 0 {
+		t.Fatalf("HTTP executor called %d times for disallowed kid, want 0", executor.calls)
+	}
+	if store.preHTTPCalls != 1 || store.preHTTPOption.Reason != delivery.ReasonSecretInvalid {
+		t.Fatalf("pre-HTTP calls=%d reason=%q, want 1 / %q", store.preHTTPCalls, store.preHTTPOption.Reason, delivery.ReasonSecretInvalid)
+	}
+	if got := metricValue(t, metrics, "hookflow_worker_secret_invalid_total"); got != 1 {
+		t.Fatalf("hookflow_worker_secret_invalid_total = %d, want 1", got)
+	}

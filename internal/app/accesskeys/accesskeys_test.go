@@ -89,6 +89,18 @@ func TestValidationErrorsCarryNoKeyMaterial(t *testing.T) {
 			_, _, err := service.Create(ctx, "018f0000-0000-7000-8000-000000000001", "", nil, nil)
 			return err
 		}, ErrInvalidName},
+		{"create invalid scope typo", func() error {
+			_, _, err := service.Create(ctx, "018f0000-0000-7000-8000-000000000001", "operator", []string{"endpoint:read"}, nil)
+			return err
+		}, ErrInvalidScope},
+		{"create wildcard scope", func() error {
+			_, _, err := service.Create(ctx, "018f0000-0000-7000-8000-000000000001", "operator", []string{"*"}, nil)
+			return err
+		}, ErrInvalidScope},
+		{"create blank scope", func() error {
+			_, _, err := service.Create(ctx, "018f0000-0000-7000-8000-000000000001", "operator", []string{""}, nil)
+			return err
+		}, ErrInvalidScope},
 		{"list organization", func() error {
 			_, err := service.List(ctx, "not-a-uuid")
 			return err
@@ -151,6 +163,13 @@ func TestOperatorFailuresReturnNoMetadata(t *testing.T) {
 		}},
 		{"create name", func() error {
 			token, metadata, err := service.Create(ctx, validOrganization, "", nil, nil)
+			if token != "" || !reflect.DeepEqual(metadata, apikey.Metadata{}) {
+				t.Fatalf("Create() returned token=%q metadata=%+v on failure", token, metadata)
+			}
+			return err
+		}},
+		{"create invalid scope", func() error {
+			token, metadata, err := service.Create(ctx, validOrganization, "operator", []string{"events:write,typo"}, nil)
 			if token != "" || !reflect.DeepEqual(metadata, apikey.Metadata{}) {
 				t.Fatalf("Create() returned token=%q metadata=%+v on failure", token, metadata)
 			}

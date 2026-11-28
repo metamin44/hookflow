@@ -1,9 +1,15 @@
 package apikey
 
 import (
+	"errors"
+	"fmt"
 	"slices"
 	"strings"
 )
+
+// ErrInvalidScope reports an unrecognized, wildcard, or empty scope entry
+// supplied when creating an API key.
+var ErrInvalidScope = errors.New("invalid api key scope")
 
 // Approved scope names.
 const (
@@ -21,8 +27,9 @@ const (
 	ScopeOperationsRead = "operations:read"
 )
 
-// Set is a parsed scope grant. Unknown scopes and wildcards are ignored; an
-// empty grant means events:write only.
+// Set is a parsed scope grant. On persisted rows, an empty slice represents
+// the legacy/default events:write grant; non-empty persisted rows containing
+// only unrecognized or wildcard values grant zero privileges.
 type Set struct {
 	eventsWrite     bool
 	endpointsRead   bool
@@ -35,43 +42,70 @@ type Set struct {
 	operationsRead  bool
 }
 
-// Parse interprets stored or operator-supplied scope values.
+// Parse interprets persisted scope values for authentication. An empty slice
+// represents the default events:write grant (matching the schema default '{}').
+// Non-empty rows containing only unknown or wildcard entries fail closed with
+// zero privileges rather than escalating to events:write.
 func Parse(values []string) Set {
+	if len(values) == 0 {
+		return Set{eventsWrite: true}
+	}
 	var set Set
 	for _, value := range values {
 		for _, part := range strings.Split(value, ",") {
-			switch strings.TrimSpace(part) {
-			case ScopeEventsWrite:
-				set.eventsWrite = true
-			case ScopeEndpointsRead:
-				set.endpointsRead = true
-			case ScopeEndpointsWrite:
-				set.endpointsWrite = true
-			case ScopeSecretsRotate:
-				set.secretsRotate = true
-			case ScopeBillingRead:
-				set.billingRead = true
-			case ScopeBillingWrite:
-				set.billingWrite = true
-			case ScopeDeliveriesRead:
-				set.deliveriesRead = true
-			case ScopeDeliveriesRetry:
-				set.deliveriesRetry = true
-			case ScopeOperationsRead:
-				set.operationsRead = true
-			}
+			applyScope(&set, strings.TrimSpace(part))
 		}
-	}
-	if !set.any() {
-		set.eventsWrite = true
 	}
 	return set
 }
 
-func (s Set) any() bool {
-	return s.eventsWrite || s.endpointsRead || s.endpointsWrite ||
-		s.secretsRotate || s.billingRead || s.billingWrite || s.deliveriesRead ||
-		s.deliveriesRetry || s.operationsRead
+// ParseStrict interprets operator-supplied scopes at API key creation time.
+// An omitted scope list (nil or empty slice) defaults to events:write; any
+// explicitly supplied empty, blank, wildcard, or unrecognized scope entry is
+// rejected with ErrInvalidScope.
+func ParseStrict(values []string) (Set, error) {
+	if len(values) == 0 {
+		return Set{eventsWrite: true}, nil
+	}
+	var set Set
+	for _, value := range values {
+		for _, part := range strings.Split(value, ",") {
+			trimmed := strings.TrimSpace(part)
+			if trimmed == "" {
+				return Set{}, fmt.Errorf("%w: empty scope entry", ErrInvalidScope)
+			}
+			if !applyScope(&set, trimmed) {
+				return Set{}, fmt.Errorf("%w: unsupported scope", ErrInvalidScope)
+			}
+		}
+	}
+	return set, nil
+}
+
+func applyScope(set *Set, scope string) bool {
+	switch scope {
+	case ScopeEventsWrite:
+		set.eventsWrite = true
+	case ScopeEndpointsRead:
+		set.endpointsRead = true
+	case ScopeEndpointsWrite:
+		set.endpointsWrite = true
+	case ScopeSecretsRotate:
+		set.secretsRotate = true
+	case ScopeBillingRead:
+		set.billingRead = true
+	case ScopeBillingWrite:
+		set.billingWrite = true
+	case ScopeDeliveriesRead:
+		set.deliveriesRead = true
+	case ScopeDeliveriesRetry:
+		set.deliveriesRetry = true
+	case ScopeOperationsRead:
+		set.operationsRead = true
+	default:
+		return false
+	}
+	return true
 }
 
 // AllowsEventsWrite reports the events:write capability.

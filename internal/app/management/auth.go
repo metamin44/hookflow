@@ -69,6 +69,8 @@ func (a *Authenticator) Authenticate(ctx context.Context, authorization string) 
 		OrganizationID:     record.OrganizationID,
 		OrganizationStatus: record.OrganizationStatus,
 	}
+	// Parse persisted scopes fail-closed: unknown-only persisted rows never
+	// escalate to events:write and resolve to zero privileges.
 	return identity, apikey.Parse(record.Scopes), nil
 }
 

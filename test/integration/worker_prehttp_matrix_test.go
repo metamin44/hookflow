@@ -253,6 +253,76 @@ func TestWorkerPreHTTPDispositionMatrixIntegration(t *testing.T) {
 			wantLastErrorMessage: "could not be authenticated or decrypted",
 		},
 		{
+			name: "disallowed retired kid present in provider terminalizes without unwrap",
+			secret: func(t *testing.T, f *fixture) string {
+				retiredProvider, err := kek.NewMemoryProvider("kek-retired", map[string][]byte{
+					"kek-1":       bytes.Repeat([]byte{0x11}, secrets.DEKSize),
+					"kek-retired": bytes.Repeat([]byte{0x22}, secrets.DEKSize),
+				}, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				orgUUID, err := secrets.ParseUUID(f.orgID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				epUUID, err := secrets.ParseUUID(f.endpointID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				dek := bytes.Repeat([]byte{0x33}, secrets.DEKSize)
+				nonce := bytes.Repeat([]byte{0x44}, secrets.NonceSize)
+				aad, err := secrets.BuildAAD(secrets.AlgorithmAES256GCM, secrets.PurposeWebhookSecret, nonce, orgUUID, epUUID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ct, tag, err := secrets.Seal(dek, nonce, []byte("integration-webhook-secret-0123456789"), aad[:])
+				if err != nil {
+					t.Fatal(err)
+				}
+				wrapped, err := retiredProvider.Wrap(context.Background(), dek, kek.Context{OrganizationID: orgUUID, EndpointID: epUUID})
+				if err != nil {
+					t.Fatal(err)
+				}
+				encoded, err := (secrets.Envelope{
+					Version:    secrets.EnvelopeVersion,
+					Algorithm:  secrets.AlgorithmAES256GCM,
+					Purpose:    secrets.PurposeWebhookSecret,
+					KID:        wrapped.KID,
+					Provider:   secrets.ProviderLocalFile,
+					WrappedDEK: wrapped.Blob,
+					Nonce:      nonce,
+					Ciphertext: ct,
+					Tag:        tag,
+				}).Encode()
+				if err != nil {
+					t.Fatal(err)
+				}
+				return encoded
+			},
+			provider: func(f *fixture, _ seededDelivery) kek.Provider {
+				multi, err := kek.NewMemoryProvider("kek-1", map[string][]byte{
+					"kek-1":       bytes.Repeat([]byte{0x11}, secrets.DEKSize),
+					"kek-retired": bytes.Repeat([]byte{0x22}, secrets.DEKSize),
+				}, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return &providerBehavior{
+					base: multi,
+					unwrap: func(context.Context, kek.Wrapped, kek.Context) ([]byte, error) {
+						t.Error("provider.Unwrap must not be invoked for a disallowed kid")
+						return nil, errors.New("unexpected unwrap for disallowed kid")
+					},
+				}
+			},
+			wantHTTP: 0, wantState: "failed", wantAttemptRows: 0, wantAttemptCount: 0,
+			wantCompleted: true, wantNextAttempt: false, wantLeaseCleared: true,
+			wantDispatchSeq: 1, wantOutboxRows: 1, wantAck: 1,
+			wantReasonMetric: "hookflow_worker_secret_invalid_total", wantReasonValue: 1,
+			wantLastErrorMessage: "could not be authenticated or decrypted",
+		},
+		{
 			name: "disallowed provider terminalizes",
 			secret: func(t *testing.T, f *fixture) string {
 				return f.buildSecretEnvelope(t, f.orgID, f.endpointID, f.orgID, f.endpointID,

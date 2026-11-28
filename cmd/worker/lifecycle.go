@@ -77,7 +77,7 @@ func defaultDependencies() dependencies {
 			return database.NewPoolWithSize(ctx, cfg, size)
 		},
 		newProvider: func(security config.DeliverySecurity) (kek.Provider, error) {
-			provider, err := kek.NewFileProvider(security.KeyringPath, security.CurrentKID, kek.FileOptions{})
+			provider, err := kek.NewFileProvider(security.KeyringPath, security.CurrentKID, kek.FileOptions{AllowedKIDs: security.AllowedKIDs})
 			if err != nil {
 				return nil, err
 			}

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/metamin44/hookflow/internal/app/accesskeys"
+	"github.com/metamin44/hookflow/internal/modules/apikey"
 	"github.com/metamin44/hookflow/internal/platform/config"
 	"github.com/metamin44/hookflow/internal/platform/database"
 	"github.com/metamin44/hookflow/internal/platform/secrets"
@@ -114,12 +115,22 @@ func runCreate(ctx context.Context, args []string, stdout, stderr io.Writer, ser
 	if *expires < 0 {
 		return errors.New("-expires must not be negative")
 	}
+	scopesProvided := false
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "scopes" {
+			scopesProvided = true
+		}
+	})
+	parsedScopes, err := parseScopeFlag(*scopes, scopesProvided)
+	if err != nil {
+		return err
+	}
 	var expiresAt *time.Time
 	if *expires > 0 {
 		value := now().UTC().Add(*expires)
 		expiresAt = &value
 	}
-	token, record, err := service.Create(ctx, *organization, *name, splitScopes(*scopes), expiresAt)
+	token, record, err := service.Create(ctx, *organization, *name, parsedScopes, expiresAt)
 	if err != nil {
 		return err
 	}
@@ -193,18 +204,15 @@ func runRevoke(ctx context.Context, args []string, stdout, stderr io.Writer, ser
 	return nil
 }
 
-func splitScopes(value string) []string {
-	if strings.TrimSpace(value) == "" {
-		return nil
+func parseScopeFlag(value string, provided bool) ([]string, error) {
+	if !provided {
+		return nil, nil
 	}
-	parts := strings.Split(value, ",")
-	scopes := make([]string, 0, len(parts))
-	for _, part := range parts {
-		if trimmed := strings.TrimSpace(part); trimmed != "" {
-			scopes = append(scopes, trimmed)
-		}
+	parsed, err := apikey.ParseStrict([]string{value})
+	if err != nil {
+		return nil, err
 	}
-	return scopes
+	return parsed.CanonicalStrings(), nil
 }
 
 func formatTime(value *time.Time) string {

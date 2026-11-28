@@ -3,34 +3,60 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/metamin44/hookflow/internal/modules/apikey"
 	"github.com/metamin44/hookflow/internal/platform/config"
 )
 
-func TestSplitScopes(t *testing.T) {
-	tests := []struct {
+func TestParseScopeFlag(t *testing.T) {
+	valid := []struct {
+		name     string
+		input    string
+		provided bool
+		want     []string
+	}{
+		{"omitted defaults via service", "", false, nil},
+		{"one", "events:write", true, []string{"events:write"}},
+		{"many", " events:write , endpoints:read ", true, []string{"endpoints:read", "events:write"}},
+	}
+	for _, tc := range valid {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseScopeFlag(tc.input, tc.provided)
+			if err != nil {
+				t.Fatalf("parseScopeFlag(%q, %v) err = %v", tc.input, tc.provided, err)
+			}
+			if len(got) != len(tc.want) {
+				t.Fatalf("parseScopeFlag(%q, %v) = %v, want %v", tc.input, tc.provided, got, tc.want)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Fatalf("parseScopeFlag(%q, %v)[%d] = %q, want %q", tc.input, tc.provided, i, got[i], tc.want[i])
+				}
+			}
+		})
+	}
+
+	invalid := []struct {
 		name  string
 		input string
-		want  []string
 	}{
-		{"empty", "", nil},
-		{"spaces", "   ", nil},
-		{"one", "events:write", []string{"events:write"}},
-		{"many", " events:write , endpoints:read ,, ", []string{"events:write", "endpoints:read"}},
+		{"explicit empty", ""},
+		{"explicit spaces", "   "},
+		{"comma only", ","},
+		{"trailing comma", "events:write,"},
+		{"consecutive commas", "events:write,,endpoints:read"},
+		{"typo scope", "endpoint:read"},
+		{"mixed valid and typo", "events:write,typo"},
+		{"wildcard", "*"},
 	}
-	for _, testCase := range tests {
-		t.Run(testCase.name, func(t *testing.T) {
-			got := splitScopes(testCase.input)
-			if len(got) != len(testCase.want) {
-				t.Fatalf("splitScopes(%q) length = %d, want %d", testCase.input, len(got), len(testCase.want))
-			}
-			for index := range got {
-				if got[index] != testCase.want[index] {
-					t.Fatalf("splitScopes(%q)[%d] = %q, want %q", testCase.input, index, got[index], testCase.want[index])
-				}
+	for _, tc := range invalid {
+		t.Run("reject "+tc.name, func(t *testing.T) {
+			if _, err := parseScopeFlag(tc.input, true); !errors.Is(err, apikey.ErrInvalidScope) {
+				t.Fatalf("parseScopeFlag(%q, true) err = %v, want ErrInvalidScope", tc.input, err)
 			}
 		})
 	}

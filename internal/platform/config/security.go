@@ -129,6 +129,19 @@ func (s DeliverySecurity) AllowsProvider(tag byte) bool {
 	return false
 }
 
+// AllowsKID reports whether the envelope key identifier is allowlisted.
+func (s DeliverySecurity) AllowsKID(kid string) bool {
+	if kid == "" {
+		return false
+	}
+	for _, allowed := range s.AllowedKIDs {
+		if allowed == kid {
+			return true
+		}
+	}
+	return false
+}
+
 // UnsignedAllowed reports whether an empty stored secret may be sent unsigned.
 func (s DeliverySecurity) UnsignedAllowed() bool {
 	return s.Mode == ModeDevelopment && s.AllowUnsignedDelivery

@@ -53,6 +53,9 @@ func (r *Runtime) resolveSecret(ctx context.Context, claim delivery.Claim, prepa
 			message: "stored webhook secret envelope provider is not allowlisted",
 		}
 	}
+	if !r.security.AllowsKID(envelope.KID) {
+		return nil, invalidSecretFailure()
+	}
 	organizationID, err := secrets.ParseUUID(claim.OrganizationID)
 	if err != nil {
 		return nil, invalidSecretFailure()

@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -337,6 +338,98 @@ func TestTimestampToleranceBoundaries(t *testing.T) {
 	}
 	if err := at(-DefaultTolerance - time.Second); !errors.Is(err, ErrTimestampOutsideTolerance) {
 		t.Fatalf("-5m1s err = %v, want %v", err, ErrTimestampOutsideTolerance)
+	}
+	if err := at(DefaultTolerance + time.Nanosecond); !errors.Is(err, ErrTimestampOutsideTolerance) {
+		t.Fatalf("+5m1ns err = %v, want %v", err, ErrTimestampOutsideTolerance)
+	}
+	if err := at(-DefaultTolerance - time.Nanosecond); !errors.Is(err, ErrTimestampOutsideTolerance) {
+		t.Fatalf("-5m1ns err = %v, want %v", err, ErrTimestampOutsideTolerance)
+	}
+}
+
+func TestTimestampOverflowAndExtremeBoundaries(t *testing.T) {
+	secret := syntheticSecret(0x41)
+	rawKey, err := ParseSecret(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
+	body := []byte(`{"ok":true}`)
+
+	signRawTimestamp := func(ts string) http.Header {
+		mac := hmac.New(sha256.New, rawKey)
+		mac.Write(canonicalInput(testDeliveryUUID, ts, body))
+		h := make(http.Header, 3)
+		h.Set(HeaderID, testDeliveryUUID)
+		h.Set(HeaderTimestamp, ts)
+		h.Set(HeaderSignature, SignatureVersion+","+base64.StdEncoding.EncodeToString(mac.Sum(nil)))
+		return h
+	}
+
+	overflowBoundary := fmt.Sprintf("%d", now.Unix()+9223372037)
+	cases := []struct {
+		name      string
+		timestamp string
+		clock     time.Time
+		tolerance time.Duration
+	}{
+		{"far future 12000000000", "12000000000", now, DefaultTolerance},
+		{"max int64 timestamp", "9223372036854775807", now, DefaultTolerance},
+		{"max int64 with max tolerance", "9223372036854775807", now, time.Duration(math.MaxInt64)},
+		{"exact int64 duration negation boundary", overflowBoundary, now, DefaultTolerance},
+		{"epoch zero at 2026 clock", "0", now, DefaultTolerance},
+		{"epoch zero at zero time clock", "0", time.Time{}, DefaultTolerance},
+		{"just past +292y with max tolerance", overflowBoundary, now, time.Duration(math.MaxInt64)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			headers := signRawTimestamp(tc.timestamp)
+			_, err := Verify(
+				headers,
+				body,
+				secret,
+				WithClock(func() time.Time { return tc.clock }),
+				WithTolerance(tc.tolerance),
+			)
+			if !errors.Is(err, ErrTimestampOutsideTolerance) {
+				t.Fatalf("Verify(%s) err = %v, want %v", tc.timestamp, err, ErrTimestampOutsideTolerance)
+			}
+		})
+	}
+
+	// Valid timestamp within max int64 tolerance must still succeed.
+	validHeaders := signRawTimestamp(fmt.Sprintf("%d", now.Unix()+100))
+	if _, err := Verify(
+		validHeaders,
+		body,
+		secret,
+		WithClock(func() time.Time { return now }),
+		WithTolerance(time.Duration(math.MaxInt64)),
+	); err != nil {
+		t.Fatalf("valid timestamp with MaxInt64 tolerance rejected: %v", err)
+	}
+
+	// Direct helper checks for zero/negative tolerance and sub-second precision.
+	if withinTolerance(now, now.Unix(), 0) {
+		t.Fatal("withinTolerance accepted zero tolerance")
+	}
+	if withinTolerance(now, now.Unix(), -time.Second) {
+		t.Fatal("withinTolerance accepted negative tolerance")
+	}
+	if withinTolerance(now, now.Unix(), time.Duration(math.MinInt64)) {
+		t.Fatal("withinTolerance accepted MinInt64 tolerance")
+	}
+	if !withinTolerance(now.Add(500*time.Millisecond), now.Unix(), 500*time.Millisecond) {
+		t.Fatal("withinTolerance rejected exact sub-second +500ms")
+	}
+	if withinTolerance(now.Add(501*time.Millisecond), now.Unix(), 500*time.Millisecond) {
+		t.Fatal("withinTolerance accepted +501ms > 500ms")
+	}
+	if !withinTolerance(now.Add(-500*time.Millisecond), now.Unix(), 500*time.Millisecond) {
+		t.Fatal("withinTolerance rejected exact sub-second -500ms")
+	}
+	if withinTolerance(now.Add(-501*time.Millisecond), now.Unix(), 500*time.Millisecond) {
+		t.Fatal("withinTolerance accepted -501ms > 500ms")
 	}
 }
 

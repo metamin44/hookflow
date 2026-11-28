@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -165,6 +166,220 @@ func TestWebhookReceiverScenarios(t *testing.T) {
 			t.Fatalf("status=%d allow=%q, want 405 POST", rec.Code, rec.Header().Get("Allow"))
 		}
 	})
+}
+
+func TestWebhookReceiverFailureAllowsRetryAndDeduplicatesAfterSuccess(t *testing.T) {
+	secret := syntheticSecret(0x55)
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	verifier, err := buildVerifier(config{
+		CurrentSecret: secret,
+		MaxBodyBytes:  webhook.DefaultMaxBodyBytes,
+		Tolerance:     webhook.DefaultTolerance,
+	}, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	deduper := newDemoInMemoryDeduplicator(time.Hour, 100, func() time.Time { return now })
+
+	var attempts atomic.Int32
+	var shouldFail atomic.Bool
+	shouldFail.Store(true)
+	mux := newMux(verifier, deduper, discardLogger(), func(_ context.Context, _ *webhook.Delivery, _ map[string]any) error {
+		attempts.Add(1)
+		if shouldFail.Load() {
+			return errors.New("downstream database temporarily unavailable")
+		}
+		return nil
+	})
+
+	send := func(t *testing.T, id string, body []byte, ts time.Time) *httptest.ResponseRecorder {
+		t.Helper()
+		h, err := webhook.Sign(id, secret, body, ts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/webhooks", bytes.NewReader(body))
+		req.Header = h
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	const retryID = "77777777-7777-4777-8777-777777777777"
+	body := []byte(`{"order_id":"ord_retry"}`)
+
+	// Attempt 1: business handler fails with 500 -> must NOT poison deduplication.
+	rec1 := send(t, retryID, body, now)
+	if rec1.Code != http.StatusInternalServerError {
+		t.Fatalf("attempt 1 status = %d, want 500", rec1.Code)
+	}
+	if attempts.Load() != 1 {
+		t.Fatalf("attempt 1 handler calls = %d, want 1", attempts.Load())
+	}
+
+	// Attempt 2: automatic retry with same webhook-id must invoke handler and succeed.
+	shouldFail.Store(false)
+	rec2 := send(t, retryID, body, now.Add(15*time.Second))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("attempt 2 status = %d, want 200; body=%s", rec2.Code, rec2.Body.String())
+	}
+	var resp2 map[string]string
+	if err := json.Unmarshal(rec2.Body.Bytes(), &resp2); err != nil {
+		t.Fatal(err)
+	}
+	if resp2["status"] != "accepted" || attempts.Load() != 2 {
+		t.Fatalf("attempt 2 resp=%v calls=%d, want accepted / 2", resp2, attempts.Load())
+	}
+
+	// Attempt 3: duplicate after success returns 200 duplicate without re-running handler.
+	rec3 := send(t, retryID, body, now.Add(30*time.Second))
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("attempt 3 status = %d, want 200", rec3.Code)
+	}
+	var resp3 map[string]string
+	if err := json.Unmarshal(rec3.Body.Bytes(), &resp3); err != nil {
+		t.Fatal(err)
+	}
+	if resp3["status"] != "duplicate" || attempts.Load() != 2 {
+		t.Fatalf("attempt 3 resp=%v calls=%d, want duplicate / 2", resp3, attempts.Load())
+	}
+
+	// Malformed JSON (400) must not pollute deduplication state either.
+	const badJSONID = "88888888-8888-4888-8888-888888888888"
+	badRec := send(t, badJSONID, []byte(`[]`), now)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("non-object JSON status = %d, want 400", badRec.Code)
+	}
+	goodRec := send(t, badJSONID, []byte(`{"ok":true}`), now.Add(time.Second))
+	if goodRec.Code != http.StatusOK || attempts.Load() != 3 {
+		t.Fatalf("follow-up valid JSON status=%d calls=%d, want 200 / 3", goodRec.Code, attempts.Load())
+	}
+}
+
+func TestWebhookReceiverConcurrentInFlightDeduplication(t *testing.T) {
+	secret := syntheticSecret(0x66)
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	verifier, err := buildVerifier(config{
+		CurrentSecret: secret,
+		MaxBodyBytes:  webhook.DefaultMaxBodyBytes,
+		Tolerance:     webhook.DefaultTolerance,
+	}, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runCase := func(t *testing.T, firstErr error, wantAfterStatus string, wantFinalCalls int32) {
+		t.Helper()
+		deduper := newDemoInMemoryDeduplicator(time.Hour, 100, func() time.Time { return now })
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var calls atomic.Int32
+
+		mux := newMux(verifier, deduper, discardLogger(), func(_ context.Context, _ *webhook.Delivery, _ map[string]any) error {
+			n := calls.Add(1)
+			if n == 1 {
+				close(started)
+				<-release
+				return firstErr
+			}
+			return nil
+		})
+
+		const id = "99999999-9999-4999-8999-999999999999"
+		body := []byte(`{"order_id":"ord_race"}`)
+		makeReq := func(ts time.Time) *http.Request {
+			h, err := webhook.Sign(id, secret, body, ts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodPost, "/webhooks", bytes.NewReader(body))
+			req.Header = h
+			return req
+		}
+
+		firstDone := make(chan int, 1)
+		go func() {
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, makeReq(now))
+			firstDone <- rec.Code
+		}()
+
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("first request did not enter business handler")
+		}
+
+		// Concurrent duplicate arrives while first request is in flight: must get 503
+		// without executing business handler concurrently.
+		rec2 := httptest.NewRecorder()
+		mux.ServeHTTP(rec2, makeReq(now.Add(time.Second)))
+		if rec2.Code != http.StatusServiceUnavailable {
+			t.Fatalf("concurrent in-flight status = %d, want 503", rec2.Code)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("concurrent duplicate executed handler: calls = %d, want 1", calls.Load())
+		}
+
+		close(release)
+		firstCode := <-firstDone
+		if firstErr == nil && firstCode != http.StatusOK {
+			t.Fatalf("first request status = %d, want 200", firstCode)
+		}
+		if firstErr != nil && firstCode != http.StatusInternalServerError {
+			t.Fatalf("first request status = %d, want 500", firstCode)
+		}
+
+		// Follow-up request after first request finishes.
+		rec3 := httptest.NewRecorder()
+		mux.ServeHTTP(rec3, makeReq(now.Add(2*time.Second)))
+		if rec3.Code != http.StatusOK {
+			t.Fatalf("third request status = %d, want 200", rec3.Code)
+		}
+		var resp3 map[string]string
+		if err := json.Unmarshal(rec3.Body.Bytes(), &resp3); err != nil {
+			t.Fatal(err)
+		}
+		if resp3["status"] != wantAfterStatus || calls.Load() != wantFinalCalls {
+			t.Fatalf("third request resp=%v calls=%d, want %q / %d", resp3, calls.Load(), wantAfterStatus, wantFinalCalls)
+		}
+	}
+
+	t.Run("first succeeds then third deduplicated", func(t *testing.T) {
+		runCase(t, nil, "duplicate", 1)
+	})
+	t.Run("first fails then third processes", func(t *testing.T) {
+		runCase(t, errors.New("boom"), "accepted", 2)
+	})
+}
+
+func TestDeduplicatorEvictionPreservesInFlightEntries(t *testing.T) {
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	deduper := newDemoInMemoryDeduplicator(time.Hour, 2, func() time.Time { return now })
+
+	if got := deduper.Begin("in-flight-id"); got != dedupeAcquired {
+		t.Fatalf("Begin(in-flight-id) = %v, want acquired", got)
+	}
+	if got := deduper.Begin("completed-old"); got != dedupeAcquired {
+		t.Fatalf("Begin(completed-old) = %v, want acquired", got)
+	}
+	deduper.Complete("completed-old")
+
+	// Capacity is 2; adding a third entry must evict completed-old, NEVER in-flight-id.
+	now = now.Add(time.Minute)
+	if got := deduper.Begin("completed-new"); got != dedupeAcquired {
+		t.Fatalf("Begin(completed-new) = %v, want acquired", got)
+	}
+	deduper.Complete("completed-new")
+
+	if got := deduper.Begin("in-flight-id"); got != dedupeInFlight {
+		t.Fatalf("in-flight entry was evicted: Begin = %v, want in-flight", got)
+	}
+	// Abort on completed entry must be a no-op.
+	deduper.Abort("completed-new")
+	if got := deduper.Begin("completed-new"); got != dedupeDuplicate {
+		t.Fatalf("Abort removed completed entry: Begin = %v, want duplicate", got)
+	}
 }
 
 func TestRunServerGracefulShutdown(t *testing.T) {

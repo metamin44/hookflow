@@ -87,7 +87,11 @@ paths:
     get:
       operationId: getHealthLive
       summary: Process liveness probe
-      description: Reports whether the HookFlow API HTTP listener is alive. Unauthenticated.
+      description: |
+        Reports whether the HookFlow API HTTP listener process is running and
+        able to serve HTTP requests. This endpoint is unauthenticated, sets
+        `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`, and
+        does not query PostgreSQL or RabbitMQ.
       tags:
         - Health
       security: []
@@ -110,7 +114,12 @@ paths:
     get:
       operationId: getHealthReady
       summary: Database readiness probe
-      description: Performs a bounded 2-second PostgreSQL readiness ping. Unauthenticated.
+      description: |
+        Verifies API readiness by executing a bounded 2-second PostgreSQL
+        connectivity ping against the configured connection pool. This endpoint
+        is unauthenticated, sets `Cache-Control: no-store` and
+        `X-Content-Type-Options: nosniff`, and returns `503` when PostgreSQL is
+        unreachable.
       tags:
         - Health
       security: []
@@ -329,10 +338,13 @@ paths:
       operationId: listDeliveries
       summary: List webhook deliveries
       description: |
-        Returns one newest-first (`created_at DESC, id DESC`) page of delivery
-        summaries for the authenticated API key's organization.
+        Returns one newest-first (`created_at DESC, id DESC`) keyset-paginated
+        page of webhook delivery summaries belonging to the authenticated API
+        key's organization, with optional filters on endpoint, stored delivery
+        state, and creation time window.
 
-        **Required scope:** `deliveries:read`.
+        **Required scope:** `deliveries:read` (independent; not implied by any
+        other scope).
       tags:
         - Deliveries
       security:
@@ -394,10 +406,12 @@ paths:
       operationId: getDelivery
       summary: Get delivery details
       description: |
-        Returns one organization-scoped delivery summary enriched with its
-        owning `event_type` and `updated_at`.
+        Returns one organization-scoped webhook delivery summary enriched with
+        its owning event type, update timestamp, generation linkage, lease
+        progress status, and bounded sanitized diagnostics.
 
-        **Required scope:** `deliveries:read`.
+        **Required scope:** `deliveries:read` (independent; not implied by any
+        other scope).
       tags:
         - Deliveries
       security:
@@ -628,8 +642,9 @@ paths:
       operationId: listEndpoints
       summary: List live webhook endpoints
       description: |
-        Returns all non-deleted endpoints belonging to the organization with
-        redacted custom headers and without signing secrets.
+        Returns all non-deleted webhook endpoints belonging to the
+        authenticated organization, with redacted custom headers and without
+        signing secrets or entity tags.
 
         **Required scope:** `endpoints:read` (or `endpoints:write`).
       tags:
@@ -667,7 +682,10 @@ paths:
       operationId: getEndpoint
       summary: Get a webhook endpoint
       description: |
-        Returns one live endpoint and its Contract A strong `ETag`.
+        Returns one live webhook endpoint belonging to the authenticated
+        organization, with redacted custom headers, without any signing secret,
+        and accompanied by its Contract A strong `ETag` for optimistic
+        concurrency control.
 
         **Required scope:** `endpoints:read` (or `endpoints:write`).
       tags:
@@ -1048,8 +1066,9 @@ paths:
       operationId: getOrganizationSubscription
       summary: Get the current open organization subscription
       description: |
-        Returns the organization's single open (non-canceled) subscription
-        period and its strong `ETag`, or `404` when none is open.
+        Returns the organization's single currently open (non-canceled)
+        subscription period along with its Contract A strong `ETag` for
+        optimistic concurrency updates, or `404` when no open period exists.
 
         **Required scope:** `billing:read` (or `billing:write`).
       tags:
@@ -1231,8 +1250,9 @@ paths:
       operationId: listOrganizationSubscriptions
       summary: List organization subscription period history
       description: |
-        Returns every subscription period (open and canceled) ordered newest
-        first (`created_at DESC, id DESC`).
+        Returns the complete append-only history of organization subscription
+        periods (both open and canceled) ordered newest first (`created_at DESC,
+        id DESC`) for auditing and lifecycle inspection.
 
         **Required scope:** `billing:read` (or `billing:write`).
       tags:
@@ -1670,12 +1690,14 @@ components:
   schemas:
     CanonicalUUID:
       type: string
+      description: Canonical lowercase hyphenated UUID string (36 ASCII characters).
       format: uuid
       pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
       example: "019372a0-4c6a-7000-8000-000000000001"
 
     EventType:
       type: string
+      description: Exact lowercase event routing key (1 to 160 characters from `a-z`, `0-9`, `_`, `.`, `-`; no wildcards).
       minLength: 1
       maxLength: 160
       pattern: "^[a-z0-9_.-]{1,160}$"
@@ -1683,6 +1705,7 @@ components:
 
     DeliveryState:
       type: string
+      description: Persisted lifecycle state of a webhook delivery row.
       enum:
         - pending
         - retrying
@@ -1692,6 +1715,7 @@ components:
 
     AttemptOutcome:
       type: string
+      description: Stored classification of one completed HTTP delivery execution attempt.
       enum:
         - success
         - retryable_failure
@@ -1701,6 +1725,7 @@ components:
       type:
         - string
         - "null"
+      description: Categorized failure reason for a failed delivery attempt, or null on success.
       enum:
         - timeout
         - connect
@@ -1712,12 +1737,14 @@ components:
 
     EndpointStatus:
       type: string
+      description: Operational state of a live webhook endpoint (`active` receives fan-out; `paused` does not).
       enum:
         - active
         - paused
 
     OrganizationPlan:
       type: string
+      description: Schema-approved organization subscription plan tier.
       enum:
         - free
         - pro
@@ -1725,6 +1752,7 @@ components:
 
     OrganizationSubscriptionOpenStatus:
       type: string
+      description: Non-terminal lifecycle status accepted when creating or replacing an open organization subscription.
       enum:
         - trialing
         - active
@@ -1733,6 +1761,7 @@ components:
 
     OrganizationSubscriptionStatus:
       type: string
+      description: Stored organization subscription lifecycle status, including terminal `canceled`.
       enum:
         - trialing
         - active
@@ -1742,6 +1771,7 @@ components:
 
     OperationWindow:
       type: string
+      description: Closed UTC observation window supported by operational observability endpoints.
       enum:
         - 1h
         - 24h
@@ -1783,6 +1813,7 @@ components:
 
     HealthLiveResponse:
       type: object
+      description: JSON payload returned when the HTTP liveness probe succeeds.
       additionalProperties: false
       required:
         - status
@@ -1793,6 +1824,7 @@ components:
 
     HealthReadyResponse:
       type: object
+      description: JSON payload returned when PostgreSQL readiness succeeds.
       additionalProperties: false
       required:
         - status
@@ -1803,6 +1835,7 @@ components:
 
     HealthUnavailableResponse:
       type: object
+      description: JSON payload returned with HTTP 503 when PostgreSQL readiness fails.
       additionalProperties: false
       required:
         - status
@@ -1813,6 +1846,7 @@ components:
 
     HealthErrorResponse:
       type: object
+      description: Plain JSON error returned when an unsupported HTTP method targets a health probe.
       additionalProperties: false
       required:
         - error
@@ -1823,6 +1857,7 @@ components:
 
     IngestEventRequest:
       type: object
+      description: I-JSON event ingestion envelope containing an exact `event_type` and JSON object `payload`.
       additionalProperties: false
       required:
         - event_type
@@ -1837,6 +1872,7 @@ components:
 
     IngestEventResponse:
       type: object
+      description: Confirmation returned by `POST /v1/events` on initial acceptance or idempotent replay.
       additionalProperties: false
       required:
         - event_id
@@ -1854,6 +1890,7 @@ components:
 
     EventDeliveryCounts:
       type: object
+      description: Aggregate delivery counts broken down by generation and state for one event.
       additionalProperties: false
       required:
         - total
@@ -1892,6 +1929,7 @@ components:
 
     EventSummary:
       type: object
+      description: Summary projection of an ingested event without its JSON payload.
       additionalProperties: false
       required:
         - id
@@ -1915,6 +1953,7 @@ components:
 
     EventListResponse:
       type: object
+      description: Keyset-paginated list of organization event summaries.
       additionalProperties: false
       required:
         - events
@@ -1929,6 +1968,7 @@ components:
 
     EventDetail:
       type: object
+      description: Full detail view of one ingested event including stored payload and up to 100 delivery summaries.
       additionalProperties: false
       required:
         - id
@@ -1969,6 +2009,7 @@ components:
 
     DeliverySummary:
       type: object
+      description: Bounded projection of one webhook delivery row including generation lineage and sanitized diagnostics.
       additionalProperties: false
       required:
         - id
@@ -2043,6 +2084,7 @@ components:
 
     DeliveryListResponse:
       type: object
+      description: Keyset-paginated list of organization delivery summaries.
       additionalProperties: false
       required:
         - deliveries
@@ -2056,6 +2098,7 @@ components:
 
     DeliveryDetail:
       type: object
+      description: Single delivery projection enriched with owning event type and last update timestamp.
       additionalProperties: false
       required:
         - id
@@ -2135,6 +2178,7 @@ components:
 
     Attempt:
       type: object
+      description: Stored record of one completed HTTP delivery attempt without receiver headers or response body snippets.
       additionalProperties: false
       required:
         - attempt_number
@@ -2175,6 +2219,7 @@ components:
 
     AttemptListResponse:
       type: object
+      description: Keyset-paginated list of delivery attempts ordered oldest first by attempt number.
       additionalProperties: false
       required:
         - attempts
@@ -2188,6 +2233,7 @@ components:
 
     RetryDeliveryResponse:
       type: object
+      description: Newly created (or idempotently replayed) manual retry delivery generation.
       additionalProperties: false
       required:
         - id
@@ -2238,6 +2284,7 @@ components:
 
     Endpoint:
       type: object
+      description: Public redacted representation of a live organization webhook endpoint.
       additionalProperties: false
       required:
         - id
@@ -2274,6 +2321,7 @@ components:
 
     CreateEndpointRequest:
       type: object
+      description: Request document for creating a new active webhook endpoint.
       additionalProperties: false
       required:
         - name
@@ -2298,6 +2346,7 @@ components:
 
     CreateEndpointResponse:
       type: object
+      description: Newly created webhook endpoint together with its one-time `whsec_` signing secret.
       additionalProperties: false
       required:
         - id
@@ -2339,6 +2388,7 @@ components:
 
     EndpointListResponse:
       type: object
+      description: Collection of all non-deleted webhook endpoints for an organization.
       additionalProperties: false
       required:
         - endpoints
@@ -2350,6 +2400,7 @@ components:
 
     PatchEndpointRequest:
       type: object
+      description: Partial update document containing at least one writable endpoint field.
       additionalProperties: false
       minProperties: 1
       properties:
@@ -2373,6 +2424,7 @@ components:
 
     RotateEndpointSecretResponse:
       type: object
+      description: One-time disclosure payload returned after rotating an endpoint signing secret.
       additionalProperties: false
       required:
         - secret
@@ -2385,6 +2437,7 @@ components:
 
     EndpointSubscription:
       type: object
+      description: Exact-match event-type routing rule attached to a webhook endpoint.
       additionalProperties: false
       required:
         - id
@@ -2403,6 +2456,7 @@ components:
 
     EndpointSubscriptionListResponse:
       type: object
+      description: Collection of active and inactive event-type subscriptions for an endpoint.
       additionalProperties: false
       required:
         - subscriptions
@@ -2414,6 +2468,7 @@ components:
 
     CreateEndpointSubscriptionRequest:
       type: object
+      description: Request document specifying the exact `event_type` to subscribe an endpoint to.
       additionalProperties: false
       required:
         - event_type
@@ -2423,6 +2478,7 @@ components:
 
     OrganizationSubscription:
       type: object
+      description: Stored organization-level subscription period document.
       additionalProperties: false
       required:
         - id
@@ -2470,6 +2526,7 @@ components:
 
     OrganizationSubscriptionListResponse:
       type: object
+      description: Append-only list of organization subscription periods ordered newest first.
       additionalProperties: false
       required:
         - subscriptions
@@ -2481,6 +2538,7 @@ components:
 
     PutOrganizationSubscriptionRequest:
       type: object
+      description: Full replacement document for creating or updating an open organization subscription period.
       additionalProperties: false
       required:
         - plan
@@ -2508,6 +2566,7 @@ components:
 
     OperationWindowRange:
       type: object
+      description: Half-open UTC time range `[from, to)` and width in seconds for an operational aggregate query.
       additionalProperties: false
       required:
         - from
@@ -2526,6 +2585,7 @@ components:
 
     OperationalDeliveryCounts:
       type: object
+      description: Aggregate delivery cohort counts and success rate inside an observation window.
       additionalProperties: false
       required:
         - total
@@ -2575,6 +2635,7 @@ components:
 
     OperationalRetryEffectiveness:
       type: object
+      description: Outcome summary for manual retry generations (`generation > 1`) created inside an observation window.
       additionalProperties: false
       required:
         - generations
@@ -2612,6 +2673,7 @@ components:
 
     OperationalLatency:
       type: object
+      description: Average and p95 attempt duration metrics computed over completed attempts in a window.
       additionalProperties: false
       required:
         - attempts
@@ -2633,6 +2695,7 @@ components:
 
     OperationalOverview:
       type: object
+      description: Organization-level operational overview comparing the current observation window against the preceding equal window.
       additionalProperties: false
       required:
         - window
@@ -2668,6 +2731,7 @@ components:
 
     OperationalEndpointHealth:
       type: object
+      description: Observed delivery activity, success rate, and consecutive failure streak for one endpoint inside a window.
       additionalProperties: false
       required:
         - endpoint_id
@@ -2741,6 +2805,7 @@ components:
 
     OperationalEndpointHealthResponse:
       type: object
+      description: Bounded per-endpoint operational health report for an organization and observation window.
       additionalProperties: false
       required:
         - window

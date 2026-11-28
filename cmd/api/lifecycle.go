@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -28,7 +29,8 @@ import (
 
 const (
 	startupTimeout         = 10 * time.Second
-	defaultShutdownTimeout = 10 * time.Second
+	defaultShutdownTimeout = 15 * time.Second
+	metricsCloseLimit      = 5 * time.Second
 )
 
 type pool interface {
@@ -170,15 +172,43 @@ func run(ctx context.Context, deps dependencies) error {
 		return fmt.Errorf("initialize PostgreSQL: %w", err)
 	}
 
+	timeout := deps.shutdownTimeout
+	if timeout <= 0 {
+		timeout = defaultShutdownTimeout
+	}
+
+	var activeHandlers atomic.Int64
 	poolClosed := false
-	closePool := func() {
+	closePool := func(budget time.Duration) error {
 		if poolClosed {
-			return
+			return nil
+		}
+		if activeHandlers.Load() > 0 {
+			return errors.New("PostgreSQL pool left open because active HTTP handlers remain")
 		}
 		poolClosed = true
-		dbPool.Close()
+		closed := make(chan struct{})
+		go func() {
+			dbPool.Close()
+			close(closed)
+		}()
+		if budget <= 0 {
+			budget = min(timeout, metricsCloseLimit)
+		}
+		timer := time.NewTimer(budget)
+		defer timer.Stop()
+		select {
+		case <-closed:
+			return nil
+		case <-timer.C:
+			return errors.New("PostgreSQL pool cleanup exceeded the shutdown deadline")
+		}
 	}
-	defer closePool()
+	defer func() {
+		if err := closePool(min(timeout, metricsCloseLimit)); err != nil {
+			logger.Warn("deferred PostgreSQL pool cleanup incomplete", "error", err)
+		}
+	}()
 
 	logger.Info("PostgreSQL pool initialized")
 
@@ -191,7 +221,12 @@ func run(ctx context.Context, deps dependencies) error {
 	router := http.NewServeMux()
 	router.Handle("/", platformhttp.NewHandler(dbPool, logger))
 	routes(router)
-	server := platformhttp.NewServer(startup.api.Addr, router, logger)
+	trackedRouter := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		activeHandlers.Add(1)
+		defer activeHandlers.Add(-1)
+		router.ServeHTTP(w, r)
+	})
+	server := platformhttp.NewServer(startup.api.Addr, trackedRouter, logger)
 
 	listener, err := deps.listen("tcp", startup.api.Addr)
 	if err != nil {
@@ -222,22 +257,22 @@ func run(ctx context.Context, deps dependencies) error {
 	select {
 	case <-ctx.Done():
 		logger.Info("shutdown requested")
-		return shutdown(server, metricsHandle, serveErr, closePool, deps.shutdownTimeout, logger)
+		return shutdown(server, metricsHandle, serveErr, closePool, timeout, logger)
 	case err := <-serveErr:
 		if metricsHandle != nil {
-			metricsCtx, cancelMetrics := context.WithTimeout(context.Background(), deps.shutdownTimeout)
+			metricsCtx, cancelMetrics := context.WithTimeout(context.Background(), min(timeout, metricsCloseLimit))
 			metricsErr := metricsHandle.Close(metricsCtx)
 			cancelMetrics()
 			if metricsErr != nil {
 				logger.Error("metrics listener close failed", "error", metricsErr)
 			}
 		}
-		closePool()
+		poolErr := closePool(min(timeout, metricsCloseLimit))
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("HTTP server failed", "error", err)
-			return fmt.Errorf("serve HTTP: %w", err)
+			return errors.Join(fmt.Errorf("serve HTTP: %w", err), poolErr)
 		}
-		return nil
+		return poolErr
 	}
 }
 
@@ -248,7 +283,7 @@ func startOptionalMetrics(ctx context.Context, deps dependencies, address string
 	return deps.startMetrics(ctx, address, metrics, logger)
 }
 
-func shutdown(server *http.Server, metrics metricsServer, serveErr <-chan error, closePool func(), timeout time.Duration, logger *slog.Logger) error {
+func shutdown(server *http.Server, metrics metricsServer, serveErr <-chan error, closePool func(time.Duration) error, timeout time.Duration, logger *slog.Logger) error {
 	if timeout <= 0 {
 		timeout = defaultShutdownTimeout
 	}
@@ -264,14 +299,20 @@ func shutdown(server *http.Server, metrics metricsServer, serveErr <-chan error,
 		}
 	}
 	if metrics != nil {
-		shutdownErr = errors.Join(shutdownErr, metrics.Close(ctx))
+		// Use a fresh bounded context so a server.Shutdown timeout cannot
+		// leave the metrics listener running.
+		metricsCtx, cancelMetrics := context.WithTimeout(context.Background(), min(timeout, metricsCloseLimit))
+		shutdownErr = errors.Join(shutdownErr, metrics.Close(metricsCtx))
+		cancelMetrics()
 	}
 
 	if err := <-serveErr; err != nil && !errors.Is(err, http.ErrServerClosed) {
 		shutdownErr = errors.Join(shutdownErr, fmt.Errorf("serve HTTP: %w", err))
 	}
 
-	closePool()
+	if poolErr := closePool(min(timeout, metricsCloseLimit)); poolErr != nil {
+		shutdownErr = errors.Join(shutdownErr, poolErr)
+	}
 
 	if shutdownErr != nil {
 		logger.Error("shutdown failed", "error", shutdownErr)

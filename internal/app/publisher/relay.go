@@ -14,11 +14,14 @@ import (
 	"github.com/metamin44/hookflow/internal/platform/observability"
 )
 
+const releaseCleanupTimeout = 5 * time.Second
+
 // Store is the T1/T2/T3 database surface.
 type Store interface {
 	Claim(context.Context, outbox.ClaimOptions) ([]outbox.Claim, error)
 	MarkPublished(context.Context, outbox.Claim) (bool, error)
 	MarkFailed(context.Context, outbox.Failure) (outbox.FailureResult, error)
+	ReleaseUnpublished(context.Context, outbox.Claim) (bool, error)
 	ReapExpired(context.Context, outbox.ReapOptions) (outbox.ReapResult, error)
 }
 
@@ -53,6 +56,7 @@ type Relay struct {
 	logger    *slog.Logger
 	metrics   *observability.Metrics
 	reconnect int
+	now       func() time.Time
 }
 
 // NewRelay validates all dependencies and approved numeric invariants.
@@ -83,7 +87,11 @@ func NewRelay(opts Options) (*Relay, error) {
 	} {
 		metrics.Set(name, 0)
 	}
-	return &Relay{cfg: opts.Config, rabbit: opts.RabbitMQ, broker: opts.Broker, store: opts.Store, process: opts.ProcessID, newToken: opts.NewToken, logger: logger, metrics: metrics}, nil
+	return &Relay{
+		cfg: opts.Config, rabbit: opts.RabbitMQ, broker: opts.Broker, store: opts.Store,
+		process: opts.ProcessID, newToken: opts.NewToken, logger: logger, metrics: metrics,
+		now: time.Now,
+	}, nil
 }
 
 // Close releases the owned broker session.
@@ -145,6 +153,7 @@ func (r *Relay) tick(ctx context.Context) (full bool, unknown bool) {
 		if ctx.Err() != nil {
 			return false, false
 		}
+		claimStarted := r.now()
 		claims, err := r.store.Claim(ctx, outbox.ClaimOptions{
 			BatchSize: r.cfg.BatchSize, MaxClaims: r.cfg.MaxClaims,
 			LeaseDuration: r.cfg.LeaseDuration, ProcessID: r.process, NewToken: r.newToken,
@@ -166,18 +175,25 @@ func (r *Relay) tick(ctx context.Context) (full bool, unknown bool) {
 		}
 		for index, claim := range claims {
 			if ctx.Err() != nil {
-				r.failRemaining(ctx, claims[index:], "publisher stopped before publish")
+				r.releaseUnpublished(claims[index:])
+				return full, false
+			}
+			if r.leaseTooCloseToExpiry(claim, claimStarted) {
+				r.logger.Warn("publisher stopping batch before lease expiry", "remaining_claims", len(claims)-index)
+				r.releaseUnpublished(claims[index:])
 				return full, false
 			}
 			result, publishErr := r.broker.Publish(ctx, claim)
 			if publishErr != nil || result != ResultConfirmed {
-				r.failRemaining(ctx, claims[index:], "publish outcome was not confirmed")
+				r.failClaim(ctx, claim, "publish outcome was not confirmed")
+				r.releaseUnpublished(claims[index+1:])
 				return full, true
 			}
 			applied, err := r.store.MarkPublished(ctx, claim)
 			if err != nil {
 				r.logger.Error("publisher success commit failed", "error_class", "database")
-				r.failRemaining(ctx, claims[index:], "publisher success commit outcome unknown")
+				r.failClaim(ctx, claim, "publisher success commit outcome unknown")
+				r.releaseUnpublished(claims[index+1:])
 				return full, true
 			}
 			if !applied {
@@ -193,16 +209,45 @@ func (r *Relay) tick(ctx context.Context) (full bool, unknown bool) {
 	return false, false
 }
 
-func (r *Relay) failRemaining(ctx context.Context, claims []outbox.Claim, diagnostic string) {
+func (r *Relay) leaseTooCloseToExpiry(claim outbox.Claim, claimStarted time.Time) bool {
+	now := r.now()
+	if now.Sub(claimStarted)+r.cfg.ConfirmTimeout >= r.cfg.LeaseDuration {
+		return true
+	}
+	if !claim.LeaseExpiresAt.IsZero() && !claim.LeaseExpiresAt.After(now.Add(r.cfg.ConfirmTimeout)) {
+		return true
+	}
+	return false
+}
+
+func (r *Relay) failClaim(ctx context.Context, claim outbox.Claim, diagnostic string) {
+	backoff, err := Backoff(claim.ClaimCount, r.cfg.BackoffBase, r.cfg.BackoffCap, r.cfg.BackoffMin, cryptoRandomInt)
+	if err != nil {
+		r.logger.Error("publisher backoff derivation failed", "error_class", "internal")
+		return
+	}
+	accountCtx := ctx
+	var cancel context.CancelFunc
+	if accountCtx == nil || accountCtx.Err() != nil {
+		accountCtx, cancel = context.WithTimeout(context.Background(), releaseCleanupTimeout)
+		defer cancel()
+	}
+	if _, err := r.store.MarkFailed(accountCtx, outbox.Failure{Claim: claim, Backoff: backoff, Error: diagnostic}); err != nil {
+		// T3 remains the fail-closed cleanup path if T2 failure cannot commit.
+		r.logger.Error("publisher failure accounting failed", "error_class", "database")
+	}
+}
+
+func (r *Relay) releaseUnpublished(claims []outbox.Claim) {
+	if len(claims) == 0 {
+		return
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), releaseCleanupTimeout)
+	defer cancel()
 	for _, claim := range claims {
-		backoff, err := Backoff(claim.ClaimCount, r.cfg.BackoffBase, r.cfg.BackoffCap, r.cfg.BackoffMin, cryptoRandomInt)
-		if err != nil {
-			r.logger.Error("publisher backoff derivation failed", "error_class", "internal")
-			continue
-		}
-		if _, err := r.store.MarkFailed(ctx, outbox.Failure{Claim: claim, Backoff: backoff, Error: diagnostic}); err != nil && ctx.Err() == nil {
-			// T3 remains the fail-closed cleanup path if T2 failure cannot commit.
-			r.logger.Error("publisher failure accounting failed", "error_class", "database")
+		if _, err := r.store.ReleaseUnpublished(cleanupCtx, claim); err != nil {
+			// T3 remains the fail-closed cleanup path if release cannot commit.
+			r.logger.Error("publisher unpublished release failed", "error_class", "database")
 		}
 	}
 }

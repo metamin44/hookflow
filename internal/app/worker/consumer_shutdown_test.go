@@ -400,3 +400,117 @@ func TestRunGenerationBoundsInFlightWaitOnChannelClose(t *testing.T) {
 		t.Fatal("processor did not finish after release")
 	}
 }
+
+type recordingGenerationChannel struct {
+	acked  atomic.Int64
+	closed atomic.Bool
+}
+
+func (c *recordingGenerationChannel) Ack(uint64, bool) error {
+	if c.closed.Load() {
+		return errors.New("channel closed")
+	}
+	c.acked.Add(1)
+	return nil
+}
+
+func (c *recordingGenerationChannel) Reject(uint64, bool) error { return nil }
+func (c *recordingGenerationChannel) IsClosed() bool            { return c.closed.Load() }
+func (c *recordingGenerationChannel) Consume(string, string, bool, bool, bool, bool, amqp.Table) (<-chan amqp.Delivery, error) {
+	return nil, nil
+}
+
+type slowAndFastProcessor struct {
+	slowStarted   chan struct{}
+	slowExpiredCh chan struct{}
+	fastFinished  chan struct{}
+	slowExpired   atomic.Bool
+}
+
+func (p *slowAndFastProcessor) Process(ctx context.Context, handle *Handle) disposition.Decision {
+	if string(handle.Body()) == "slow" {
+		close(p.slowStarted)
+		<-ctx.Done()
+		p.slowExpired.Store(true)
+		close(p.slowExpiredCh)
+		return disposition.Decision{Action: disposition.ActionAck}
+	}
+	// Wait until the concurrent slow delivery has hit its workBudget expiry,
+	// then finish well within our own workBudget and ACK on the shared generation.
+	<-p.slowExpiredCh
+	defer close(p.fastFinished)
+	return disposition.Decision{Action: disposition.ActionAck}
+}
+
+func TestRunGenerationSlowDeliveryDoesNotBreakHealthyConcurrentDelivery(t *testing.T) {
+	ch := &recordingGenerationChannel{}
+	generation := &channelGeneration{channel: ch, closeBudget: time.Second}
+	proc := &slowAndFastProcessor{
+		slowStarted:   make(chan struct{}),
+		slowExpiredCh: make(chan struct{}),
+		fastFinished:  make(chan struct{}),
+	}
+	consumer := &Consumer{
+		prefetch: 2, workBudget: 80 * time.Millisecond, processor: proc,
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)), metrics: observability.New(),
+	}
+	deliveries := make(chan amqp.Delivery, 2)
+	returned := make(chan bool, 1)
+	go func() { returned <- consumer.runGeneration(context.Background(), generation, deliveries) }()
+
+	deliveries <- amqp.Delivery{DeliveryTag: 1, Body: []byte("slow")}
+	<-proc.slowStarted
+	// Launch fast delivery midway through slow's budget so fast still has ample
+	// budget remaining after slow's workCtx expires at t=80ms.
+	time.Sleep(35 * time.Millisecond)
+	deliveries <- amqp.Delivery{DeliveryTag: 2, Body: []byte("fast")}
+
+	select {
+	case <-proc.fastFinished:
+	case <-time.After(2 * time.Second):
+		t.Fatal("fast delivery did not finish after slow delivery expired")
+	}
+	close(deliveries)
+
+	select {
+	case graceful := <-returned:
+		if graceful {
+			t.Fatal("channel close reported graceful shutdown")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("generation did not return after deliveries closed")
+	}
+	if !proc.slowExpired.Load() {
+		t.Fatal("slow delivery did not observe workBudget expiry")
+	}
+	if got := ch.acked.Load(); got != 2 {
+		t.Fatalf("acked deliveries = %d, want 2 (healthy concurrent delivery must still ACK)", got)
+	}
+	if !generation.settled.Load() {
+		t.Fatal("generation.settled = false after successful settlements, want true")
+	}
+}
+
+func TestResetReconnectIfHealthy(t *testing.T) {
+	consumer := &Consumer{attempt: 5}
+	consumer.cfg.ReconnectMaxBackoff = 10 * time.Second
+
+	// Immediate failure with zero settlements must keep backoff elevated.
+	consumer.resetReconnectIfHealthy(false, 100*time.Millisecond)
+	if consumer.attempt != 5 {
+		t.Fatalf("attempt after immediate failure = %d, want 5", consumer.attempt)
+	}
+
+	// Healthy settlement resets backoff immediately.
+	consumer.resetReconnectIfHealthy(true, 100*time.Millisecond)
+	if consumer.attempt != 0 {
+		t.Fatalf("attempt after healthy settlement = %d, want 0", consumer.attempt)
+	}
+
+	// Long-lived idle generation also resets backoff.
+	consumer.attempt = 4
+	consumer.resetReconnectIfHealthy(false, 10*time.Second)
+	if consumer.attempt != 0 {
+		t.Fatalf("attempt after long-lived idle generation = %d, want 0", consumer.attempt)
+	}
+}

@@ -350,6 +350,42 @@ func (s *Store) MarkFailed(ctx context.Context, failure Failure) (FailureResult,
 	return result, nil
 }
 
+const releaseUnpublishedSQL = `
+WITH sampled AS (SELECT clock_timestamp() AS t)
+UPDATE outbox_messages AS o
+   SET status = 'pending',
+       attempts = GREATEST(o.attempts - 1, 0),
+       updated_at = sampled.t,
+       locked_by = NULL,
+       locked_at = NULL,
+       lease_token = NULL
+  FROM sampled
+ WHERE o.id = $1::uuid
+   AND o.status = 'publishing'
+   AND o.locked_by = $2
+   AND o.lease_token = $3::uuid
+RETURNING 1`
+
+// ReleaseUnpublished returns an untouched claimed row back to pending without
+// consuming an attempt slot or adding artificial backoff. It is fenced on the
+// owning lease tuple so a stale release cannot disturb another publisher.
+func (s *Store) ReleaseUnpublished(ctx context.Context, claim Claim) (bool, error) {
+	if err := validateClaim(claim); err != nil {
+		return false, err
+	}
+
+	var marker int
+	err := s.db.QueryRow(ctx, releaseUnpublishedSQL, claim.MessageID, claim.Owner, claim.LeaseToken).Scan(&marker)
+	if errors.Is(err, pgx.ErrNoRows) {
+		s.logger.Info("publisher unpublished release fenced")
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("release unpublished outbox claim: %w", err)
+	}
+	return true, nil
+}
+
 const reapSelectSQL = `
 SELECT id::text, attempts, available_at, locked_at, lease_token::text
   FROM outbox_messages
@@ -363,7 +399,7 @@ const reapUpdateSQL = `
 UPDATE outbox_messages
    SET status = $3::text,
        available_at = GREATEST(available_at, $4::timestamptz),
-       updated_at = $4::timestamptz,
+       updated_at = $6::timestamptz,
        locked_by = NULL,
        locked_at = NULL,
        lease_token = NULL,
@@ -461,7 +497,7 @@ func (s *Store) ReapExpired(ctx context.Context, opts ReapOptions) (ReapResult, 
 
 		var marker int
 		err = tx.QueryRow(ctx, reapUpdateSQL,
-			c.id, c.token, status, availableAt, reapDiagnostic,
+			c.id, c.token, status, availableAt, reapDiagnostic, sampledAt,
 		).Scan(&marker)
 		if errors.Is(err, pgx.ErrNoRows) {
 			continue

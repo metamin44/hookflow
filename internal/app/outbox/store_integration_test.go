@@ -718,3 +718,56 @@ func TestOldTokenAfterReplacementClaimIntegration(t *testing.T) {
 		t.Fatalf("replacement publication = %+v", row)
 	}
 }
+
+func TestReleaseUnpublishedAndReapUpdatedAtIntegration(t *testing.T) {
+	f := newPublisherFixture(t)
+	store := NewStore(f.pool, testLogger())
+	ctx := context.Background()
+
+	// 1. ReleaseUnpublished clears lease and restores attempts without backoff.
+	releaseID := f.insertOutbox(t, 1, "pending", 0, time.Now().Add(-time.Minute), "")
+	claimed := claimOne(t, store, 3)
+	if claimed.MessageID != releaseID || claimed.ClaimCount != 1 {
+		t.Fatalf("unexpected claim = %+v", claimed)
+	}
+	released, err := store.ReleaseUnpublished(ctx, claimed)
+	if err != nil || !released {
+		t.Fatalf("ReleaseUnpublished() = (%t, %v), want (true, nil)", released, err)
+	}
+	row := f.readOutbox(t, releaseID)
+	if row.status != "pending" || row.attempts != 0 || row.leaseToken != "" || row.lockedBy != "" {
+		t.Fatalf("row after ReleaseUnpublished = %+v, want pending with attempts=0 and no lease", row)
+	}
+	// A stale second release must be fenced cleanly.
+	staleReleased, err := store.ReleaseUnpublished(ctx, claimed)
+	if err != nil || staleReleased {
+		t.Fatalf("stale ReleaseUnpublished() = (%t, %v), want (false, nil)", staleReleased, err)
+	}
+
+	// 2. ReapExpired must set updated_at to DB sampled time, NOT future available_at.
+	reapID := f.insertOutbox(t, 2, "pending", 0, time.Now().Add(-time.Minute), "")
+	// Ensure releaseID does not compete by marking it published first.
+	if _, err := f.pool.Exec(ctx, `UPDATE outbox_messages SET status = 'published', published_at = now() WHERE id = $1::uuid`, releaseID); err != nil {
+		t.Fatalf("mark releaseID published: %v", err)
+	}
+	_ = claimOne(t, store, 3)
+	if _, err := f.pool.Exec(ctx, `UPDATE outbox_messages SET locked_at = now() - interval '10 minutes' WHERE id = $1::uuid`, reapID); err != nil {
+		t.Fatalf("age lease: %v", err)
+	}
+	reaped, err := store.ReapExpired(ctx, ReapOptions{
+		BatchSize:     10,
+		MaxClaims:     3,
+		LeaseDuration: time.Minute,
+		Backoff:       func(int) (time.Duration, error) { return 5 * time.Minute, nil },
+	})
+	if err != nil || len(reaped.Reaped) != 1 {
+		t.Fatalf("ReapExpired() = (%+v, %v), want 1 reaped", reaped, err)
+	}
+	var updatedAt, availableAt time.Time
+	if err := f.pool.QueryRow(ctx, `SELECT updated_at, available_at FROM outbox_messages WHERE id = $1::uuid`, reapID).Scan(&updatedAt, &availableAt); err != nil {
+		t.Fatalf("read updated_at/available_at: %v", err)
+	}
+	if !updatedAt.Before(availableAt.Add(-4 * time.Minute)) {
+		t.Fatalf("updated_at=%s was not sampled time before future available_at=%s", updatedAt, availableAt)
+	}
+}

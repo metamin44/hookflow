@@ -15,8 +15,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/metamin44/hookflow/internal/app/delivery"
 	"github.com/metamin44/hookflow/internal/app/disposition"
 	"github.com/metamin44/hookflow/internal/app/worker"
+	"github.com/metamin44/hookflow/internal/platform/id"
 	"github.com/metamin44/hookflow/internal/platform/messaging"
 	"github.com/metamin44/hookflow/internal/platform/signing"
 )
@@ -628,5 +630,80 @@ func TestWorkerConsumerMalformedPointerACKIntegration(t *testing.T) {
 	}
 	if after := f.readOutboxes(t, d.id); len(after) != 1 || after[0].id != outboxID || after[0] != beforeOutboxes[0] {
 		t.Fatalf("malformed pointer mutated outbox: before=%+v after=%+v", beforeOutboxes, after)
+	}
+}
+
+type failPrepareOnceStore struct {
+	worker.Store
+	failed atomic.Bool
+}
+
+func (s *failPrepareOnceStore) PrepareHTTP(ctx context.Context, claim delivery.Claim, required time.Duration) (delivery.HTTPPreparation, error) {
+	if s.failed.CompareAndSwap(false, true) {
+		return delivery.HTTPPreparation{}, errors.New("simulated transient PrepareHTTP database error")
+	}
+	return s.Store.PrepareHTTP(ctx, claim, required)
+}
+
+func TestWorkerPrepareTransientErrorReleasesLeaseForPromptRedeliveryIntegration(t *testing.T) {
+	f := newFixture(t)
+	var requests atomic.Int64
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
+
+	d := f.seedDelivery(t, deliverySeed{url: deliveryTestURL, payload: `{"phase13":"gap11"}`})
+	outboxID := f.seedOutbox(t, d.id, 1, "published", time.Time{}, time.Time{})
+	f.publishPointer(t, d.id, outboxID, 1)
+
+	cfg := testWorkerConfig(1)
+	store, err := delivery.NewStore(f.pool, delivery.Options{
+		NewID:             id.NewV7,
+		BuildRetryMessage: delivery.BuildRetryMessage,
+		Logger:            f.logger,
+	})
+	if err != nil {
+		t.Fatalf("delivery.NewStore: %v", err)
+	}
+	executor, err := worker.NewExecutor(worker.HTTPOptions{
+		Deadline: cfg.HTTPDeadline, HandshakeBudget: cfg.HandshakeBudget,
+		PostProcessBudget: cfg.PostProcessBudget, ShutdownReserve: cfg.ShutdownReserve,
+		ResponseBodyLimit: cfg.ResponseBodyLimit,
+		Client:            pinnedClient(t, server), Metrics: f.metrics,
+	}, signing.New(), f.logger)
+	if err != nil {
+		t.Fatalf("worker.NewExecutor: %v", err)
+	}
+	retry, err := worker.NewRetryPolicy(cfg.MaxAttempts, cfg.RetryHorizon)
+	if err != nil {
+		t.Fatalf("worker.NewRetryPolicy: %v", err)
+	}
+	wrappedStore := &failPrepareOnceStore{Store: store}
+	runtime, err := worker.NewRuntime(cfg, testSecurityConfig(), f.provider, wrappedStore, executor, retry, delivery.RandomToken, f.logger, f.metrics)
+	if err != nil {
+		t.Fatalf("worker.NewRuntime: %v", err)
+	}
+	run := startConsumer(t, f.newConsumer(t, cfg, runtime))
+	defer run.stop(t)
+
+	// Without GAP-11 fix, the first failed PrepareHTTP left the 30s lease active
+	// so immediate redelivery hit PointerDuplicate -> ACK and stalled 5+ minutes.
+	// With GAP-11 fix, ReleasePointer frees the lease so redelivery succeeds within seconds.
+	eventually(t, 6*time.Second, "redelivered pointer succeeds promptly after transient PrepareHTTP error", func() error {
+		if row := f.readDelivery(t, d.id); row.state != "succeeded" || row.attemptCount != 1 {
+			return &stateError{got: row.state, attempts: row.attemptCount, want: "succeeded"}
+		}
+		if info := f.queueInfo(t, messaging.DispatchQueue); info.MessagesReady != 0 || info.MessagesUnacknowledged != 0 {
+			return &queueStateError{info: info}
+		}
+		return nil
+	})
+	if !wrappedStore.failed.Load() {
+		t.Fatal("simulated transient PrepareHTTP error was never triggered")
+	}
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("HTTP requests = %d, want 1", got)
 	}
 }

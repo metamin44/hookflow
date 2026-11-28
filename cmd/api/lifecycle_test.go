@@ -322,8 +322,15 @@ func TestRunShutdownTimeoutForcesClose(t *testing.T) {
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("run() error = %v, want a wrapped deadline error", err)
 		}
+		if !strings.Contains(err.Error(), "PostgreSQL pool left open") {
+			t.Fatalf("run() error = %v, want pool-left-open safety diagnostic", err)
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("run() did not stop after shutdown timeout")
+	}
+
+	if got := p.closeCount.Load(); got != 0 {
+		t.Fatalf("pool Close() calls while handler was active = %d, want 0", got)
 	}
 
 	close(release)
@@ -337,10 +344,117 @@ func TestRunShutdownTimeoutForcesClose(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("HTTP client did not finish")
 	}
+}
 
-	if got := p.closeCount.Load(); got != 1 {
-		t.Fatalf("pool Close() calls = %d, want 1", got)
+type recordingMetricsServer struct {
+	closeCtxErr atomic.Value
+	closed      atomic.Int32
+}
+
+func (m *recordingMetricsServer) Close(ctx context.Context) error {
+	m.closed.Add(1)
+	if err := ctx.Err(); err != nil {
+		m.closeCtxErr.Store(err)
 	}
+	return ctx.Err()
+}
+
+func (m *recordingMetricsServer) Addr() string { return "127.0.0.1:0" }
+
+func TestRunShutdownClosesMetricsWithFreshContextAfterServerTimeout(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enteredOnce sync.Once
+
+	p := &fakePool{
+		pingFn: func(context.Context) error {
+			enteredOnce.Do(func() { close(entered) })
+			<-release
+			return nil
+		},
+	}
+	metricsSrv := &recordingMetricsServer{}
+	deps := happyDependencies(p)
+	deps.shutdownTimeout = 50 * time.Millisecond
+	deps.loadMetricsAddr = func() (string, error) { return "127.0.0.1:0", nil }
+	deps.startMetrics = func(context.Context, string, *observability.Metrics, *slog.Logger) (metricsServer, error) {
+		return metricsSrv, nil
+	}
+	started := make(chan string, 1)
+	deps.onStarted = func(listener net.Listener) { started <- listener.Addr().String() }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- run(ctx, deps) }()
+	addr := waitForStart(t, started, done)
+
+	go func() {
+		client := &http.Client{Timeout: 2 * time.Second}
+		if resp, err := client.Get("http://" + addr + "/health/ready"); err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}
+	}()
+	<-entered
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("run() error = %v, want wrapped deadline error", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("run() did not stop after shutdown timeout")
+	}
+	close(release)
+	if got := metricsSrv.closed.Load(); got != 1 {
+		t.Fatalf("metrics Close() calls = %d, want 1", got)
+	}
+	if err := metricsSrv.closeCtxErr.Load(); err != nil {
+		t.Fatalf("metrics Close() received canceled/expired context: %v", err)
+	}
+}
+
+type blockingClosePool struct {
+	fakePool
+	started  chan struct{}
+	release  chan struct{}
+	finished chan struct{}
+}
+
+func (p *blockingClosePool) Close() {
+	close(p.started)
+	<-p.release
+	p.fakePool.Close()
+	close(p.finished)
+}
+
+func TestRunPoolCloseIsBoundedOnShutdown(t *testing.T) {
+	p := &blockingClosePool{started: make(chan struct{}), release: make(chan struct{}), finished: make(chan struct{})}
+	deps := happyDependencies(&p.fakePool)
+	deps.newPool = func(context.Context, config.Database) (pool, error) { return p, nil }
+	deps.shutdownTimeout = 50 * time.Millisecond
+	started := make(chan string, 1)
+	deps.onStarted = func(listener net.Listener) { started <- listener.Addr().String() }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- run(ctx, deps) }()
+	waitForStart(t, started, done)
+	cancel()
+	<-p.started
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "pool cleanup exceeded") {
+			t.Fatalf("error = %v, want pool cleanup timeout", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocking pool Close() hung API shutdown")
+	}
+	close(p.release)
+	<-p.finished
 }
 
 func TestRunMetricsConfigurationFailurePrecedesPool(t *testing.T) {

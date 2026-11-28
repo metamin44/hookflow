@@ -104,30 +104,50 @@ func invalidSecretFailure() *preHTTPFailure {
 	}
 }
 
-// settlePreHTTP persists a pre-HTTP disposition under a fresh bounded context so
-// an expired resolution deadline cannot lose the durable failure record. Broker
-// settlement remains ACK-after-commit.
-func (r *Runtime) settlePreHTTP(ctx context.Context, claim delivery.Claim, failure preHTTPFailure) disposition.Decision {
+// admitSettlementContext atomically admits a bounded database settlement call
+// under the per-work force-stop gate, decoupled from the expiring work budget.
+func (r *Runtime) admitSettlementContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc, bool) {
+	if timeout <= 0 {
+		timeout = preHTTPSettlementTimeout
+	}
 	work := settlementWork(ctx)
 	if work != nil && !work.admitSettlement() {
-		return disposition.Decide(disposition.OutcomeUncertain, false)
+		return nil, func() {}, false
 	}
 	forceCtx := settlementForceContext(ctx)
-	settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), preHTTPSettlementTimeout)
-	defer cancel()
+	// #nosec G118 -- cancel is returned to the caller (or invoked on early abort below).
+	settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	if forceCtx != nil {
 		// Cancellation may be asynchronous, but admission above is the atomic
 		// force-stop gate. A force-stop after admission cancels this admitted work;
 		// it cannot make an unadmitted database call start later.
 		stop := context.AfterFunc(forceCtx, cancel)
-		defer stop()
+		origCancel := cancel
+		cancel = func() {
+			stop()
+			origCancel()
+		}
 		if forceCtx.Err() != nil {
-			return disposition.Decide(disposition.OutcomeUncertain, false)
+			cancel()
+			return nil, func() {}, false
 		}
 	}
 	if settleCtx.Err() != nil {
+		cancel()
+		return nil, func() {}, false
+	}
+	return settleCtx, cancel, true
+}
+
+// settlePreHTTP persists a pre-HTTP disposition under a fresh bounded context so
+// an expired resolution deadline cannot lose the durable failure record. Broker
+// settlement remains ACK-after-commit.
+func (r *Runtime) settlePreHTTP(ctx context.Context, claim delivery.Claim, failure preHTTPFailure) disposition.Decision {
+	settleCtx, cancel, ok := r.admitSettlementContext(ctx, preHTTPSettlementTimeout)
+	if !ok {
 		return disposition.Decide(disposition.OutcomeUncertain, false)
 	}
+	defer cancel()
 
 	options := delivery.PreHTTPFailureOptions{Reason: failure.reason, Error: failure.message}
 	if failure.reason.Transient() {
@@ -153,6 +173,23 @@ func (r *Runtime) settlePreHTTP(ctx context.Context, claim delivery.Claim, failu
 		return disposition.Decide(disposition.OutcomeUncertain, false)
 	}
 	return disposition.Decide(disposition.OutcomeFailed, result.Applied || result.Fenced)
+}
+
+func (r *Runtime) releaseClaim(ctx context.Context, claim delivery.Claim) bool {
+	releaseTimeout := min(r.cfg.PostProcessBudget, preHTTPSettlementTimeout)
+	if releaseTimeout <= 0 {
+		releaseTimeout = preHTTPSettlementTimeout
+	}
+	releaseCtx, cancel, ok := r.admitSettlementContext(ctx, releaseTimeout)
+	if !ok {
+		return false
+	}
+	defer cancel()
+	if _, err := r.store.ReleasePointer(releaseCtx, claim); err != nil {
+		r.logger.Warn("pre-HTTP lease release failed", "error_class", "database")
+		return false
+	}
+	return true
 }
 
 func preHTTPMetric(reason delivery.PreHTTPReason) string {
@@ -303,7 +340,14 @@ func (r *Runtime) Process(ctx context.Context, handle *Handle) disposition.Decis
 		_, retryAfter := retryMetadata(outcome.ResponseHeaders)
 		decision = r.retry.Decision(claim.DeliveryID, claim.AttemptCount+1, outcome.ResponseStatus, retryAfter)
 	}
-	completed, err := r.store.Complete(ctx, claim, outcome, decision)
+	completeTimeout := max(r.cfg.PostProcessBudget, preHTTPSettlementTimeout)
+	completeCtx, cancelComplete, ok := r.admitSettlementContext(ctx, completeTimeout)
+	if !ok {
+		r.metrics.Add("hookflow_worker_uncertain_total", 1)
+		return disposition.Decide(disposition.OutcomeUncertain, false)
+	}
+	defer cancelComplete()
+	completed, err := r.store.Complete(completeCtx, claim, outcome, decision)
 	if err != nil {
 		// A lost commit response is not evidence that no mutation occurred.
 		r.metrics.Add("hookflow_worker_uncertain_total", 1)
@@ -335,7 +379,8 @@ func (r *Runtime) Process(ctx context.Context, handle *Handle) disposition.Decis
 
 // settlePreparationError dispositions a failed HTTP preparation. No branch
 // acknowledges: the pointer either stays owned by another generation or is
-// released for a paced retry.
+// released for a paced retry. If release cannot be confirmed, the pointer is
+// held rather than immediately requeued into a guaranteed PointerDuplicate ACK.
 func (r *Runtime) settlePreparationError(ctx context.Context, pointer delivery.Pointer, claim delivery.Claim, err error) disposition.Decision {
 	switch {
 	case errors.Is(err, delivery.ErrPointerStale):
@@ -344,18 +389,21 @@ func (r *Runtime) settlePreparationError(ctx context.Context, pointer delivery.P
 		return r.expire(ctx, pointer)
 	case errors.Is(err, delivery.ErrInsufficientLease):
 		r.metrics.Add("hookflow_worker_budget_refused_total", 1)
-		if _, releaseErr := r.store.ReleasePointer(ctx, claim); releaseErr != nil {
-			return disposition.Decide(disposition.OutcomeTransientFailure, false)
+		if !r.releaseClaim(ctx, claim) {
+			return disposition.Decide(disposition.OutcomeUncertain, false)
 		}
 		return disposition.Decide(disposition.OutcomeTransientFailure, false)
 	default:
+		if !r.releaseClaim(ctx, claim) {
+			return disposition.Decide(disposition.OutcomeUncertain, false)
+		}
 		return disposition.Decide(disposition.OutcomeTransientFailure, false)
 	}
 }
 
 // settleExecutionError dispositions an executor refusal. A typed pre-HTTP
-// failure terminalizes without HTTP; lease loss releases the pointer and keeps
-// the retry paced.
+// failure terminalizes without HTTP; pre-send refusals release the pointer so
+// redelivery does not collide with an active lease.
 func (r *Runtime) settleExecutionError(ctx context.Context, claim delivery.Claim, err error) disposition.Decision {
 	var preHTTP *delivery.PreHTTPError
 	switch {
@@ -366,11 +414,14 @@ func (r *Runtime) settleExecutionError(ctx context.Context, claim delivery.Claim
 		})
 	case errors.Is(err, delivery.ErrInsufficientLease):
 		r.metrics.Add("hookflow_worker_budget_refused_total", 1)
-		if _, releaseErr := r.store.ReleasePointer(ctx, claim); releaseErr != nil {
-			return disposition.Decide(disposition.OutcomeTransientFailure, false)
+		if !r.releaseClaim(ctx, claim) {
+			return disposition.Decide(disposition.OutcomeUncertain, false)
 		}
 		return disposition.Decide(disposition.OutcomeTransientFailure, false)
 	default:
+		if !r.releaseClaim(ctx, claim) {
+			return disposition.Decide(disposition.OutcomeUncertain, false)
+		}
 		return disposition.Decide(disposition.OutcomeTransientFailure, false)
 	}
 }

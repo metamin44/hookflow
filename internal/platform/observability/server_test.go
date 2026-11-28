@@ -45,3 +45,26 @@ func TestStartServerBindsLoopback(t *testing.T) {
 		t.Fatalf("Close() error: %v", err)
 	}
 }
+
+func TestStartServerNilLoggerAndCloseBeforeCancelStopsWatcher(t *testing.T) {
+	// Never-canceled parent context verifies Close() unblocks and exits the
+	// watcher goroutine rather than leaking it forever.
+	server, err := StartServer(context.Background(), "127.0.0.1:0", nil, nil)
+	if err != nil {
+		t.Fatalf("StartServer(nil metrics, nil logger) error: %v", err)
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := server.Close(shutdownCtx); err != nil {
+		t.Fatalf("Close() error: %v", err)
+	}
+	select {
+	case <-server.watchDone:
+	case <-time.After(time.Second):
+		t.Fatal("metrics context-watcher goroutine leaked after Close()")
+	}
+	// Second Close must be idempotent.
+	if err := server.Close(shutdownCtx); err != nil {
+		t.Fatalf("second Close() error: %v", err)
+	}
+}

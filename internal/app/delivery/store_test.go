@@ -182,8 +182,9 @@ func TestValidateOutcome(t *testing.T) {
 	}
 	unicodeOutcome := validOutcome(OutcomeSuccess)
 	unicodeOutcome.ResponseBodySnippet = strings.Repeat("界", 2000)
+	unicodeOutcome.ErrorMessage = strings.Repeat("界", 500)
 	if err := validateOutcome(unicodeOutcome); err != nil {
-		t.Fatalf("UTF-8 snippet within the 2000-character limit rejected: %v", err)
+		t.Fatalf("UTF-8 snippet/message within rune limits rejected: %v", err)
 	}
 	cases := []struct {
 		name   string
@@ -197,6 +198,7 @@ func TestValidateOutcome(t *testing.T) {
 		{"body", func(o *Outcome) { o.ResponseBodySnippet = strings.Repeat("x", 2001) }},
 		{"class", func(o *Outcome) { o.ErrorClass = "panic" }},
 		{"message", func(o *Outcome) { o.ErrorMessage = strings.Repeat("x", 501) }},
+		{"unicode message over limit", func(o *Outcome) { o.ErrorMessage = strings.Repeat("界", 501) }},
 		{"duration", func(o *Outcome) { o.Duration = -1 }},
 		{"started", func(o *Outcome) { o.StartedAt = time.Time{} }},
 		{"finished", func(o *Outcome) { o.FinishedAt = time.Time{} }},

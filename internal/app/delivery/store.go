@@ -850,7 +850,7 @@ func validateOutcome(outcome Outcome) error {
 			return errors.New("delivery attempt error class is not supported")
 		}
 	}
-	if len(outcome.ErrorMessage) > 500 {
+	if utf8.RuneCountInString(outcome.ErrorMessage) > 500 {
 		return errors.New("delivery attempt error message exceeds 500 characters")
 	}
 	if outcome.Duration < 0 {

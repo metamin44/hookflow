@@ -249,6 +249,7 @@ func (c *Consumer) Run(ctx context.Context) error {
 			continue
 		}
 
+		generationStarted := time.Now()
 		graceful := c.runGeneration(ctx, generation, deliveries)
 		generation.close()
 		_ = conn.Close()
@@ -259,6 +260,7 @@ func (c *Consumer) Run(ctx context.Context) error {
 		if graceful || ctx.Err() != nil {
 			return nil //nolint:nilerr // A closed generation during shutdown is expected.
 		}
+		c.resetReconnectIfHealthy(generation.settled.Load(), time.Since(generationStarted))
 		c.logger.Warn("worker reconnecting after channel generation loss")
 		if err := c.waitReconnect(ctx); err != nil {
 			return nil //nolint:nilerr // Reconnect backoff ends only on shutdown.
@@ -361,14 +363,12 @@ func (c *Consumer) runGeneration(ctx context.Context, generation *channelGenerat
 				defer forceCancel()
 				defer func() { <-semaphore }()
 				defer c.metrics.Add("hookflow_worker_in_flight", -1)
-				stopWatch := messaging.WatchConnectionContext(workCtx, generation.conn)
-				defer stopWatch()
 				handle := newHandle(generation, delivery)
 				decision := c.processor.Process(workCtx, handle)
 				if !work.admitSettlement() {
 					return // Force-stop leaves the broker delivery unsettled.
 				}
-				settlementFailed := c.apply(decision, handle)
+				settlementFailed := c.apply(forceCtx, decision, handle)
 				if decision.Action == disposition.ActionHold || settlementFailed {
 					stopOnce.Do(func() { close(stop) })
 				}
@@ -413,21 +413,58 @@ func (c *Consumer) forceDrainBudget() time.Duration {
 	return preHTTPSettlementTimeout
 }
 
-func (c *Consumer) apply(decision disposition.Decision, handle *Handle) bool {
+func (c *Consumer) settlementTimeout() time.Duration {
+	if c.cfg.ConnectTimeout > 0 {
+		return c.cfg.ConnectTimeout
+	}
+	return c.workBudget
+}
+
+func (c *Consumer) healthyGenerationThreshold() time.Duration {
+	if c.cfg.ReconnectMaxBackoff > 0 {
+		return c.cfg.ReconnectMaxBackoff
+	}
+	return 10 * time.Second
+}
+
+func (c *Consumer) resetReconnectIfHealthy(settled bool, elapsed time.Duration) {
+	if settled || elapsed >= c.healthyGenerationThreshold() {
+		c.attempt = 0
+	}
+}
+
+func (c *Consumer) apply(forceCtx context.Context, decision disposition.Decision, handle *Handle) bool {
+	if decision.Action == disposition.ActionHold {
+		return false
+	}
+	if handle != nil && handle.generation != nil && handle.generation.conn != nil {
+		parent := context.Background()
+		if forceCtx != nil {
+			parent = forceCtx
+		}
+		settleCtx, cancel := context.WithTimeout(parent, c.settlementTimeout())
+		defer cancel()
+		stopWatch := messaging.WatchConnectionContext(settleCtx, handle.generation.conn)
+		defer stopWatch()
+	}
 	var err error
 	switch decision.Action {
 	case disposition.ActionAck:
 		err = handle.Ack()
 		if err == nil {
 			c.metrics.Add("hookflow_worker_acked_total", 1)
+			if handle != nil && handle.generation != nil {
+				handle.generation.settled.Store(true)
+			}
 		}
 	case disposition.ActionRejectRequeue:
 		err = handle.RejectRequeue()
 		if err == nil {
 			c.metrics.Add("hookflow_worker_rejected_total", 1)
+			if handle != nil && handle.generation != nil {
+				handle.generation.settled.Store(true)
+			}
 		}
-	case disposition.ActionHold:
-		return false
 	default:
 		err = errors.New("unknown disposition action")
 	}

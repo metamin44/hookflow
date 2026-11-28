@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
@@ -30,6 +31,7 @@ type channelGeneration struct {
 	closeBudget  time.Duration
 	closeChannel func() error
 	closed       bool
+	settled      atomic.Bool
 }
 
 // Handle is a type-safe broker delivery owned by exactly one channel generation.

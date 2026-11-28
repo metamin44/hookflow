@@ -8,20 +8,21 @@ import (
 
 const (
 	readHeaderTimeout = 5 * time.Second
+	readTimeout       = 15 * time.Second
+	writeTimeout      = 30 * time.Second
 	idleTimeout       = 60 * time.Second
 	maxHeaderBytes    = 1 << 20
 )
 
-// NewServer builds the API HTTP server with conservative transport limits.
-//
-// ReadTimeout and WriteTimeout are intentionally left unset: HookFlow will
-// eventually carry webhook traffic whose useful request duration is not known
-// yet, so a global deadline now would be an unapproved constraint.
+// NewServer builds the API HTTP server with bounded transport timeouts sized
+// for synchronous JSON API endpoints (1 MiB max body, 30s default SDK timeout).
 func NewServer(addr string, handler http.Handler, logger *slog.Logger) *http.Server {
 	server := &http.Server{
 		Addr:              addr,
 		Handler:           handler,
 		ReadHeaderTimeout: readHeaderTimeout,
+		ReadTimeout:       readTimeout,
+		WriteTimeout:      writeTimeout,
 		IdleTimeout:       idleTimeout,
 		MaxHeaderBytes:    maxHeaderBytes,
 	}

@@ -589,6 +589,7 @@ paths:
         - $ref: "#/components/parameters/OrganizationIDPath"
       requestBody:
         required: true
+        description: JSON object defining the new webhook endpoint name, destination HTTPS URL (port 443, public host), optional description, and optional allowlisted custom headers.
         content:
           application/json:
             schema:
@@ -747,6 +748,7 @@ paths:
         - $ref: "#/components/parameters/IfMatchRequiredHeader"
       requestBody:
         required: true
+        description: Partial JSON object containing one or more writable endpoint fields (`name`, nullable `description`, `url`, `http_headers`, or `status`).
         content:
           application/json:
             schema:
@@ -962,6 +964,7 @@ paths:
         - $ref: "#/components/parameters/EndpointIDPath"
       requestBody:
         required: true
+        description: JSON object specifying the exact lowercase `event_type` routing key to subscribe the endpoint to.
         content:
           application/json:
             schema:
@@ -1131,6 +1134,7 @@ paths:
         - $ref: "#/components/parameters/IfMatchOptionalHeader"
       requestBody:
         required: true
+        description: Full replacement JSON object for creating or updating the organization's open subscription period (`plan`, non-terminal `status`, and optional period or trial timestamps).
         content:
           application/json:
             schema:

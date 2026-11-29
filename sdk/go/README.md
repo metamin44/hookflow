@@ -21,7 +21,7 @@ Official zero-dependency Go SDK for the [HookFlow](../../README.md) transactiona
 ## Installation
 
 ```bash
-go get github.com/metamin44/hookflow/sdk/go@v0.1.0
+go get github.com/metamin44/hookflow/sdk/go@v0.1.1
 ```
 
 Import paths:
@@ -150,4 +150,4 @@ func newWebhookHandler() (http.HandlerFunc, error) {
 - **End-to-End Developer Quickstart:** [docs/guides/quickstart.md](../../docs/guides/quickstart.md)
 - **Webhook Signature Verification Guide:** [docs/guides/webhook-signature-verification.md](../../docs/guides/webhook-signature-verification.md)
 - **Runnable Go Webhook Receiver Example:** [examples/webhook-receiver/README.md](../../examples/webhook-receiver/README.md)
-- **Package Documentation:** [doc.go](doc.go), [webhook/doc.go](webhook/doc.go), and Go Reference at [pkg.go.dev/github.com/metamin44/hookflow/sdk/go@v0.1.0](https://pkg.go.dev/github.com/metamin44/hookflow/sdk/go@v0.1.0) / [pkg.go.dev/github.com/metamin44/hookflow/sdk/go@v0.1.0/webhook](https://pkg.go.dev/github.com/metamin44/hookflow/sdk/go@v0.1.0/webhook)
+- **Package Documentation:** [doc.go](doc.go), [webhook/doc.go](webhook/doc.go), and Go Reference at [pkg.go.dev/github.com/metamin44/hookflow/sdk/go@v0.1.1](https://pkg.go.dev/github.com/metamin44/hookflow/sdk/go@v0.1.1) / [pkg.go.dev/github.com/metamin44/hookflow/sdk/go@v0.1.1/webhook](https://pkg.go.dev/github.com/metamin44/hookflow/sdk/go@v0.1.1/webhook)

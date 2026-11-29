@@ -4,13 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -456,5 +460,96 @@ func TestEnsureTopologyRejectsUnavailableConnection(t *testing.T) {
 	cancel()
 	if err := EnsureTopology(ctx, nil, cfg); !errors.Is(err, context.Canceled) {
 		t.Fatalf("EnsureTopology() error = %v, want context canceled", err)
+	}
+}
+
+func TestVerifyTopologyPassiveRejectsUnavailableConnection(t *testing.T) {
+	if err := VerifyTopologyPassive(context.Background(), nil); err == nil {
+		t.Fatal("VerifyTopologyPassive() accepted a nil connection")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := VerifyTopologyPassive(ctx, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("VerifyTopologyPassive() error = %v, want context canceled", err)
+	}
+}
+
+func TestManagementClientDisablesHTTPProxy(t *testing.T) {
+	var proxyHits atomic.Int32
+	proxyTrap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		proxyHits.Add(1)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	t.Cleanup(proxyTrap.Close)
+	t.Setenv("HTTP_PROXY", proxyTrap.URL)
+	t.Setenv("HTTPS_PROXY", proxyTrap.URL)
+	t.Setenv("NO_PROXY", "")
+
+	state := validManagementState()
+	server := newManagementServer(t, state)
+	if err := VerifyPolicy(context.Background(), policyTestConfig(server.URL)); err != nil {
+		t.Fatalf("VerifyPolicy() with HTTP_PROXY trap error = %v", err)
+	}
+	if hits := proxyHits.Load(); hits != 0 {
+		t.Fatalf("management client routed %d request(s) through HTTP_PROXY; expected Proxy: nil", hits)
+	}
+}
+
+func TestManagementClientTLSAndCustomCACert(t *testing.T) {
+	state := validManagementState()
+	plain := newManagementServer(t, state)
+	tlsServer := httptest.NewTLSServer(plain.Config.Handler)
+	t.Cleanup(tlsServer.Close)
+
+	// Without custom CA, self-signed TLS server MUST fail closed (no InsecureSkipVerify).
+	cfg := policyTestConfig(tlsServer.URL)
+	cfg.Mode = config.ModeProduction
+	cfg.URI = "amqps://" + testAMQPUsername + ":" + testAMQPPassword + "@broker.example.com/team%2Fblue"
+	if err := VerifyPolicy(context.Background(), cfg); err == nil {
+		t.Fatal("VerifyPolicy() accepted untrusted self-signed TLS certificate without CA")
+	}
+
+	// Write the test server's certificate as PEM CA bundle and verify success.
+	caPath := filepath.Join(t.TempDir(), "ca.pem")
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: tlsServer.Certificate().Raw})
+	if err := os.WriteFile(caPath, pemBytes, 0o600); err != nil {
+		t.Fatalf("write temp CA cert: %v", err)
+	}
+	cfg.CACertPath = caPath
+	if err := VerifyPolicy(context.Background(), cfg); err != nil {
+		t.Fatalf("VerifyPolicy() with valid custom CA error = %v", err)
+	}
+
+	// Production mode must reject http:// management URL and amqp:// URI.
+	httpCfg := policyTestConfig("http://127.0.0.1:15672")
+	httpCfg.Mode = config.ModeProduction
+	httpCfg.URI = cfg.URI
+	if err := VerifyPolicy(context.Background(), httpCfg); err == nil {
+		t.Fatal("production VerifyPolicy() accepted http:// management URL")
+	}
+	plainDialCfg := policyTestConfig(tlsServer.URL)
+	plainDialCfg.Mode = config.ModeProduction
+	if _, err := Dial(context.Background(), plainDialCfg); err == nil {
+		t.Fatal("production Dial() accepted amqp:// URI")
+	}
+}
+
+func TestVerifyPolicyFailsClosedWhenMissingWithoutMutating(t *testing.T) {
+	state := validManagementState()
+	state.existing = nil
+	state.policies = nil
+	state.namedStatus = http.StatusNotFound
+	server := newManagementServer(t, state)
+
+	if err := VerifyPolicy(context.Background(), policyTestConfig(server.URL)); err == nil {
+		t.Fatal("VerifyPolicy() succeeded when required policy was missing")
+	}
+	state.mu.Lock()
+	reqs := append([]managementRequest(nil), state.requests...)
+	state.mu.Unlock()
+	for _, req := range reqs {
+		if req.method == http.MethodPut {
+			t.Fatal("VerifyPolicy() issued a mutating PUT request")
+		}
 	}
 }

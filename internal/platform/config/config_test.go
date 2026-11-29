@@ -3,16 +3,18 @@ package config
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func baseEnv() map[string]string {
 	return map[string]string{
-		EnvDBName:     "hookflow_dev",
-		EnvDBUser:     "hookflow",
-		EnvDBPassword: "unit-test-password",
-		EnvDBHost:     "127.0.0.1",
-		EnvDBPort:     "5433",
-		EnvDBSSLMode:  "disable",
+		EnvDeploymentMode: string(ModeDevelopment),
+		EnvDBName:         "hookflow_dev",
+		EnvDBUser:         "hookflow",
+		EnvDBPassword:     "unit-test-password",
+		EnvDBHost:         "127.0.0.1",
+		EnvDBPort:         "5433",
+		EnvDBSSLMode:      "disable",
 	}
 }
 
@@ -190,5 +192,132 @@ func TestLoadErrorDoesNotLeakPassword(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), env[EnvDBPassword]) {
 		t.Fatal("configuration error contains the database password")
+	}
+}
+
+func TestLoadRequiresExplicitDeploymentMode(t *testing.T) {
+	for _, value := range []string{"", "staging"} {
+		t.Run("mode_"+value, func(t *testing.T) {
+			env := baseEnv()
+			if value == "" {
+				delete(env, EnvDeploymentMode)
+			} else {
+				env[EnvDeploymentMode] = value
+			}
+			_, err := load(lookupFrom(env))
+			if err == nil || !strings.Contains(err.Error(), EnvDeploymentMode) {
+				t.Fatalf("load() error = %v, want %s error", err, EnvDeploymentMode)
+			}
+		})
+	}
+}
+
+func TestLoadProductionSSLModePolicy(t *testing.T) {
+	for _, sslMode := range []string{"disable", "allow", "prefer"} {
+		t.Run("reject_"+sslMode, func(t *testing.T) {
+			env := baseEnv()
+			env[EnvDeploymentMode] = string(ModeProduction)
+			env[EnvDBSSLMode] = sslMode
+			if _, err := load(lookupFrom(env)); err == nil {
+				t.Fatalf("production accepted insecure sslmode %q", sslMode)
+			}
+		})
+	}
+	for _, sslMode := range productionSSLModes {
+		t.Run("accept_"+sslMode, func(t *testing.T) {
+			env := baseEnv()
+			env[EnvDeploymentMode] = string(ModeProduction)
+			env[EnvDBSSLMode] = sslMode
+			cfg, err := load(lookupFrom(env))
+			if err != nil {
+				t.Fatalf("production rejected sslmode %q: %v", sslMode, err)
+			}
+			if cfg.Mode != ModeProduction || cfg.Database.SSLMode != sslMode {
+				t.Fatalf("got mode=%q sslmode=%q", cfg.Mode, cfg.Database.SSLMode)
+			}
+		})
+	}
+}
+
+func TestLoadDatabasePoolTimeoutsAndTLSOptions(t *testing.T) {
+	cfg, err := load(lookupFrom(baseEnv()))
+	if err != nil {
+		t.Fatalf("load() defaults error: %v", err)
+	}
+	if cfg.Database.TargetSessionAttrs != "read-write" ||
+		cfg.Database.MinConns != 2 ||
+		cfg.Database.MaxConnLifetime != 30*time.Minute ||
+		cfg.Database.MaxConnIdleTime != 5*time.Minute ||
+		cfg.Database.HealthCheckPeriod != 30*time.Second ||
+		cfg.Database.StatementTimeout != 30*time.Second ||
+		cfg.Database.StatementTimeoutExplicit ||
+		cfg.Database.LockTimeout != 5*time.Second ||
+		cfg.Database.LockTimeoutExplicit ||
+		cfg.Database.IdleInTransactionSessionTimeout != 30*time.Second {
+		t.Fatalf("unexpected database defaults: %+v", cfg.Database)
+	}
+
+	env := baseEnv()
+	env[EnvDeploymentMode] = string(ModeProduction)
+	env[EnvDBSSLMode] = "verify-full"
+	env[EnvDBSSLRootCert] = "/etc/ssl/certs/pg-ca.pem"
+	env[EnvDBTargetSessionAttrs] = "primary"
+	env[EnvDBMaxConns] = "16"
+	env[EnvDBMinConns] = "4"
+	env[EnvDBMaxConnLifetime] = "45m"
+	env[EnvDBMaxConnIdleTime] = "10m"
+	env[EnvDBHealthCheckPeriod] = "15s"
+	env[EnvDBStatementTimeout] = "0"
+	env[EnvDBLockTimeout] = "2s"
+	env[EnvDBIdleInTransactionSessionTimeout] = "20s"
+	cfg, err = load(lookupFrom(env))
+	if err != nil {
+		t.Fatalf("load() overrides error: %v", err)
+	}
+	if cfg.Database.SSLRootCert != "/etc/ssl/certs/pg-ca.pem" ||
+		cfg.Database.TargetSessionAttrs != "primary" ||
+		cfg.Database.MaxConns != 16 || cfg.Database.MinConns != 4 ||
+		cfg.Database.StatementTimeout != 0 || !cfg.Database.StatementTimeoutExplicit ||
+		cfg.Database.LockTimeout != 2*time.Second || !cfg.Database.LockTimeoutExplicit ||
+		cfg.Database.IdleInTransactionSessionTimeout != 20*time.Second {
+		t.Fatalf("unexpected database overrides: %+v", cfg.Database)
+	}
+
+	// Default MinConns clamps to MaxConns when MaxConns=1 and MinConns is unset.
+	clampEnv := baseEnv()
+	clampEnv[EnvDBMaxConns] = "1"
+	clamped, err := load(lookupFrom(clampEnv))
+	if err != nil {
+		t.Fatalf("load() with MaxConns=1 error: %v", err)
+	}
+	if clamped.Database.MinConns != 1 {
+		t.Fatalf("MinConns = %d, want 1", clamped.Database.MinConns)
+	}
+
+	// Explicit MinConns > MaxConns fails closed.
+	badMin := baseEnv()
+	badMin[EnvDBMaxConns] = "4"
+	badMin[EnvDBMinConns] = "5"
+	if _, err := load(lookupFrom(badMin)); err == nil {
+		t.Fatal("accepted MinConns > MaxConns")
+	}
+
+	// SSLRootCert with sslmode=disable fails closed.
+	badCert := baseEnv()
+	badCert[EnvDBSSLRootCert] = "/etc/ssl/ca.pem"
+	if _, err := load(lookupFrom(badCert)); err == nil {
+		t.Fatal("accepted SSLRootCert with sslmode=disable")
+	}
+
+	// Invalid target_session_attrs and negative timeouts fail closed.
+	badAttrs := baseEnv()
+	badAttrs[EnvDBTargetSessionAttrs] = "invalid"
+	if _, err := load(lookupFrom(badAttrs)); err == nil {
+		t.Fatal("accepted invalid target_session_attrs")
+	}
+	badTimeout := baseEnv()
+	badTimeout[EnvDBStatementTimeout] = "-1s"
+	if _, err := load(lookupFrom(badTimeout)); err == nil {
+		t.Fatal("accepted negative statement_timeout")
 	}
 }

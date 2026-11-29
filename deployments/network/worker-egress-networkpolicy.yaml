@@ -1,0 +1,79 @@
+# Portable L3/L4 Kubernetes NetworkPolicy for HookFlow Delivery Worker Egress
+# Provider-neutral template (OD-P14-03 / GAP-07).
+#
+# Application-layer SSRF validation (HTTPS-only, port 443, pinned IP, Proxy:nil)
+# does NOT replace network-layer egress enforcement. Customize the internal
+# PostgreSQL, RabbitMQ, and DNS selectors/CIDRs for your cluster before deploy.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: hookflow-worker-egress
+  labels:
+    app.kubernetes.io/name: hookflow
+    app.kubernetes.io/component: worker
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: hookflow
+      app.kubernetes.io/component: worker
+  policyTypes:
+    - Egress
+  egress:
+    # 1. Cluster DNS resolution (UDP/TCP 53)
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # 2. Internal PostgreSQL TLS (replace podSelector/ipBlock for your topology)
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: postgresql
+      ports:
+        - protocol: TCP
+          port: 5432
+    # 3. Internal RabbitMQ AMQPS (runtime uses AMQPS only; no Management HTTP 15671/15672)
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: rabbitmq
+      ports:
+        - protocol: TCP
+          port: 5671
+    # 4. Public webhook delivery over HTTPS TCP/443 only; explicitly deny private,
+    #    loopback, link-local, cloud metadata (169.254.169.254), and CGNAT CIDRs.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 100.64.0.0/10
+              - 127.0.0.0/8
+              - 169.254.0.0/16
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 224.0.0.0/4
+              - 240.0.0.0/4
+      ports:
+        - protocol: TCP
+          port: 443
+    # IPv6 public HTTPS TCP/443 only (for dual-stack clusters; exclude ULA, link-local, loopback, NAT64/mapped)
+    - to:
+        - ipBlock:
+            cidr: ::/0
+            except:
+              - ::1/128
+              - ::ffff:0:0/96
+              - ::ffff:0:0:0/96
+              - 64:ff9b::/96
+              - fc00::/7
+              - fe80::/10
+              - ff00::/8
+      ports:
+        - protocol: TCP
+          port: 443

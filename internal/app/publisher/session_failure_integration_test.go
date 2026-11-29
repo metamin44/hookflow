@@ -21,6 +21,17 @@ func integrationSession(t *testing.T) (*Session, config.RabbitMQ) {
 	if err != nil {
 		t.Skipf("integration RabbitMQ configuration unavailable: %v", err)
 	}
+	if cfg.ManagementURL != "" {
+		bootCtx, bootCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		conn, bootErr := messaging.ConnectAndEnsure(bootCtx, cfg)
+		bootCancel()
+		if bootErr != nil {
+			t.Fatalf("bootstrap RabbitMQ topology: %v", bootErr)
+		}
+		_ = messaging.CloseChannelAndConnection(conn, nil, cfg.ConnectTimeout)
+	}
+	// Prove publisher.Session runs passive AMQP verification with no management URL.
+	cfg.ManagementURL = ""
 	session, err := NewSession(cfg, 2*time.Second, slog.New(slog.NewTextHandler(io.Discard, nil)), observability.New())
 	if err != nil {
 		t.Fatal(err)

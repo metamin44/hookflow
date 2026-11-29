@@ -1362,8 +1362,10 @@ func TestDecryptFailureExpiredLeaseIntegration(t *testing.T) {
 	f := newIntegrationFixture(t)
 	store := newTestStore(t, f, nil)
 
-	run := func(t *testing.T, eventExpiresAt time.Time) {
-		t.Helper()
+	// OD-P14-07 Option 2A: elapsed worker lease during a live event schedules a
+	// paced retry rather than falsely expiring the delivery; only events.expires_at
+	// determines permanent expiry.
+	t.Run("live event", func(t *testing.T) {
 		now := time.Now()
 		token := testUUID(t)
 		leaseExpiry := now.Add(-time.Minute)
@@ -1372,7 +1374,72 @@ func TestDecryptFailureExpiredLeaseIntegration(t *testing.T) {
 			leaseToken:     token,
 			leaseExpiresAt: leaseExpiry,
 			eventReceived:  now.Add(-2 * time.Hour),
-			eventExpiresAt: eventExpiresAt,
+			eventExpiresAt: now.Add(time.Hour),
+		})
+		claim := Claim{
+			OrganizationID: f.orgID,
+			DeliveryID:     d.id,
+			EventID:        d.eventID,
+			EndpointID:     f.endpointID,
+			DispatchSeq:    1,
+			LeaseToken:     token,
+			LeaseExpiresAt: leaseExpiry,
+		}
+
+		result, err := store.RecordDecryptFailure(context.Background(), claim, DecryptFailureOptions{
+			Pacing: 30 * time.Second,
+			Error:  "decrypt: unable to open secret envelope",
+		})
+		if err != nil {
+			t.Fatalf("RecordDecryptFailure() error: %v", err)
+		}
+		if !result.Applied || result.Expired || result.Fenced || !result.AckEligible || result.RetrySequence != 2 {
+			t.Fatalf("unexpected live-event disposition result: %+v", result)
+		}
+
+		row := f.readDelivery(t, d.id)
+		if row.state != "pending" || row.completedAt.Valid || !row.nextAttemptAt.Valid {
+			t.Fatalf("live-event late lease did not schedule paced retry: %+v", row)
+		}
+		if row.leaseToken != "" || row.leaseExpiresAt.Valid {
+			t.Fatalf("live-event late lease did not clear the lease: %+v", row)
+		}
+		if row.dispatchSeq != 2 || row.attemptCount != 0 {
+			t.Fatalf("live-event late lease accounting mismatch: %+v", row)
+		}
+		if !row.lastError.Valid || !strings.Contains(row.lastError.String, "decrypt") {
+			t.Fatalf("live-event late lease last_error = %+v", row.lastError)
+		}
+		if n := f.attemptCount(t, d.id); n != 0 {
+			t.Fatalf("live-event late lease wrote %d attempt rows", n)
+		}
+		if rows := f.outboxRows(t, d.id); len(rows) != 1 || rows[0].sequence != 2 {
+			t.Fatalf("live-event late lease outbox rows = %+v, want 1 row for seq 2", rows)
+		}
+
+		// A repeated disposition with the old claim is safely fenced.
+		again, err := store.RecordDecryptFailure(context.Background(), claim, DecryptFailureOptions{
+			Pacing: 30 * time.Second,
+			Error:  "decrypt: unable to open secret envelope",
+		})
+		if err != nil {
+			t.Fatalf("repeated RecordDecryptFailure() error: %v", err)
+		}
+		if !again.Fenced || again.Applied || !again.AckEligible {
+			t.Fatalf("repeated disposition result = %+v", again)
+		}
+	})
+
+	t.Run("event already expired", func(t *testing.T) {
+		now := time.Now()
+		token := testUUID(t)
+		leaseExpiry := now.Add(-time.Minute)
+		d := f.seedDelivery(t, deliverySeed{
+			nextAttemptAt:  now.Add(-time.Minute),
+			leaseToken:     token,
+			leaseExpiresAt: leaseExpiry,
+			eventReceived:  now.Add(-2 * time.Hour),
+			eventExpiresAt: now.Add(-time.Hour),
 		})
 		claim := Claim{
 			OrganizationID: f.orgID,
@@ -1397,26 +1464,24 @@ func TestDecryptFailureExpiredLeaseIntegration(t *testing.T) {
 
 		row := f.readDelivery(t, d.id)
 		if row.state != "expired" || !row.completedAt.Valid || row.nextAttemptAt.Valid {
-			t.Fatalf("expired lease did not terminalize the delivery: %+v", row)
+			t.Fatalf("expired event did not terminalize the delivery: %+v", row)
 		}
 		if row.leaseToken != "" || row.leaseExpiresAt.Valid {
-			t.Fatalf("expired lease disposition did not clear the lease: %+v", row)
+			t.Fatalf("expired event disposition did not clear the lease: %+v", row)
 		}
 		if row.dispatchSeq != 1 || row.attemptCount != 0 {
-			t.Fatalf("expired lease disposition changed accounting: %+v", row)
+			t.Fatalf("expired event disposition changed accounting: %+v", row)
 		}
 		if !row.lastError.Valid || !strings.Contains(row.lastError.String, "decrypt") {
-			t.Fatalf("expired lease disposition last_error = %+v", row.lastError)
+			t.Fatalf("expired event disposition last_error = %+v", row.lastError)
 		}
 		if n := f.attemptCount(t, d.id); n != 0 {
-			t.Fatalf("expired lease disposition wrote %d attempt rows", n)
+			t.Fatalf("expired event disposition wrote %d attempt rows", n)
 		}
 		if rows := f.outboxRows(t, d.id); len(rows) != 0 {
-			t.Fatalf("expired lease disposition wrote %d outbox rows", len(rows))
+			t.Fatalf("expired event disposition wrote %d outbox rows", len(rows))
 		}
 
-		// A repeated disposition for the now-terminal delivery is safely fenced
-		// and writes nothing further.
 		again, err := store.RecordDecryptFailure(context.Background(), claim, DecryptFailureOptions{
 			Pacing: 30 * time.Second,
 			Error:  "decrypt: unable to open secret envelope",
@@ -1436,13 +1501,6 @@ func TestDecryptFailureExpiredLeaseIntegration(t *testing.T) {
 		if rows := f.outboxRows(t, d.id); len(rows) != 0 {
 			t.Fatalf("repeated disposition wrote %d outbox rows", len(rows))
 		}
-	}
-
-	t.Run("live event", func(t *testing.T) {
-		run(t, time.Now().Add(time.Hour))
-	})
-	t.Run("event already expired", func(t *testing.T) {
-		run(t, time.Now().Add(-time.Hour))
 	})
 }
 

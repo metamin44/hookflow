@@ -1,0 +1,90 @@
+{
+  "title": "HookFlow Operations Overview (Portable)",
+  "uid": "hookflow-ops-overview",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "timezone": "utc",
+  "tags": ["hookflow", "webhooks", "operations"],
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "type": "datasource",
+        "query": "prometheus",
+        "current": {
+          "text": "Prometheus",
+          "value": "Prometheus"
+        }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Publisher Ready Instances",
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        { "expr": "sum(hookflow_publisher_ready)", "refId": "A" }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Worker Ready Instances",
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        { "expr": "sum(hookflow_worker_ready)", "refId": "A" }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "KEK Unwrap Errors (15m)",
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        { "expr": "sum(increase(hookflow_kek_unwrap_errors_total[15m]))", "refId": "A" }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Destination Policy Rejects (15m)",
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        { "expr": "sum(increase(hookflow_worker_destination_disallowed_total[15m]))", "refId": "A" }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Broker Reconnects & Ambiguous Publishes",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        { "expr": "sum(rate(hookflow_publisher_reconnect_total[5m]))", "legendFormat": "publisher reconnects/s", "refId": "A" },
+        { "expr": "sum(rate(hookflow_worker_reconnect_total[5m]))", "legendFormat": "worker reconnects/s", "refId": "B" },
+        { "expr": "sum(rate(hookflow_publisher_unknown_total[5m]))", "legendFormat": "publisher ambiguous/s", "refId": "C" },
+        { "expr": "sum(rate(hookflow_publisher_returned_total[5m]))", "legendFormat": "publisher returned/s", "refId": "D" }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Worker Rejections, Stale Handles & KEK Unwraps",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        { "expr": "sum(rate(hookflow_worker_rejected_total[5m]))", "legendFormat": "worker rejected/s", "refId": "A" },
+        { "expr": "sum(rate(hookflow_worker_stale_handle_total[5m]))", "legendFormat": "worker stale handles/s", "refId": "B" },
+        { "expr": "sum(rate(hookflow_kek_unwrap_total[5m]))", "legendFormat": "kek unwrap attempts/s", "refId": "C" },
+        { "expr": "sum(rate(hookflow_kek_unwrap_errors_total[5m]))", "legendFormat": "kek unwrap errors/s", "refId": "D" }
+      ]
+    }
+  ]
+}

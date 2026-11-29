@@ -1,0 +1,140 @@
+# HookFlow Delivery Worker Deployment (Portable, Cloud-Agnostic)
+# terminationGracePeriodSeconds (45s) exceeds default worker shutdown timeout (40s).
+# Combine with deployments/network/worker-egress-networkpolicy.yaml for L3/L4 egress defense in depth.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hookflow-worker
+  labels:
+    app.kubernetes.io/name: hookflow
+    app.kubernetes.io/component: worker
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: hookflow
+      app.kubernetes.io/component: worker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: hookflow
+        app.kubernetes.io/component: worker
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: "/metrics"
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 45
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: worker
+          image: hookflow-worker:replace-with-pinned-digest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: metrics
+              containerPort: 9090
+              protocol: TCP
+          env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: HOOKFLOW_DEPLOYMENT_MODE
+              value: "production"
+            - name: HOOKFLOW_METRICS_ADDR
+              value: "$(POD_IP):9090"
+            - name: HOOKFLOW_DB_HOST
+              valueFrom:
+                configMapKeyRef:
+                  name: hookflow-config
+                  key: db_host
+            - name: HOOKFLOW_DB_PORT
+              valueFrom:
+                configMapKeyRef:
+                  name: hookflow-config
+                  key: db_port
+            - name: HOOKFLOW_DB_NAME
+              valueFrom:
+                configMapKeyRef:
+                  name: hookflow-config
+                  key: db_name
+            - name: HOOKFLOW_DB_SSLMODE
+              value: "verify-full"
+            - name: HOOKFLOW_DB_SSLROOTCERT
+              value: "/etc/hookflow/certs/db-ca.crt"
+            - name: HOOKFLOW_DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: hookflow-worker-db-credentials
+                  key: username
+            - name: HOOKFLOW_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: hookflow-worker-db-credentials
+                  key: password
+            # Least-privilege RabbitMQ consumer credentials (no configure/management permissions).
+            - name: HOOKFLOW_RABBITMQ_URI
+              valueFrom:
+                secretKeyRef:
+                  name: hookflow-worker-broker-credentials
+                  key: amqps_uri
+            - name: HOOKFLOW_RABBITMQ_CA_CERT
+              value: "/etc/hookflow/certs/broker-ca.crt"
+            - name: HOOKFLOW_SECRET_PROVIDER
+              valueFrom:
+                configMapKeyRef:
+                  name: hookflow-config
+                  key: secret_provider
+            - name: HOOKFLOW_KEK_CURRENT_KID
+              valueFrom:
+                configMapKeyRef:
+                  name: hookflow-config
+                  key: kek_current_kid
+            - name: HOOKFLOW_KEK_ALLOWED_KIDS
+              valueFrom:
+                configMapKeyRef:
+                  name: hookflow-config
+                  key: kek_allowed_kids
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "1000m"
+              memory: "512Mi"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: metrics
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 2
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: metrics
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          volumeMounts:
+            - name: ca-bundle
+              mountPath: /etc/hookflow/certs
+              readOnly: true
+      volumes:
+        - name: ca-bundle
+          configMap:
+            name: hookflow-ca-certificates

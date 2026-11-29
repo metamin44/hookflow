@@ -29,7 +29,7 @@ func TestProhibitedIPv4Ranges(t *testing.T) {
 func TestProhibitedIPv6Ranges(t *testing.T) {
 	t.Parallel()
 	for _, value := range []string{
-		"::/128", "::1/128", "::/96", "::ffff:0:0/96", "64:ff9b::/96",
+		"::/128", "::1/128", "::/96", "::ffff:0:0/96", "::ffff:0:0:0/96", "64:ff9b::/96",
 		"64:ff9b:1::/48", "100::/64", "2001::/23", "2001:db8::/32", "2002::/16",
 		"3fff::/20", "5f00::/16", "fc00::/7", "fe80::/10", "fec0::/10", "ff00::/8",
 	} {
@@ -49,6 +49,7 @@ func TestClassifiedAddressesAreProhibited(t *testing.T) {
 	for _, value := range []string{
 		"169.254.10.20", "224.0.0.1", "255.255.255.255", "0.0.0.0",
 		"fe80::1", "fec0::1", "feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "ff02::1", "ff01::1", "fd00::1", "::1", "::",
+		"::ffff:0:10.0.0.1", "::ffff:0:8.8.8.8", "::ffff:0:169.254.169.254",
 	} {
 		value := value
 		t.Run(value, func(t *testing.T) {

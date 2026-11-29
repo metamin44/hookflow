@@ -73,7 +73,7 @@ func happyDependencies(p *fakePool) dependencies {
 		loadEndpointLimits: func() (config.EndpointLimits, error) {
 			return config.EndpointLimits{MaxActivePerOrganization: 100}, nil
 		},
-		newManagement: func(pool, config.DeliverySecurity, config.EndpointLimits, *observability.Metrics, *slog.Logger) (managementRoutes, error) {
+		newManagement: func(pool, config.API, config.DeliverySecurity, config.EndpointLimits, *observability.Metrics, *slog.Logger) (managementRoutes, error) {
 			return func(*http.ServeMux) {}, nil
 		},
 		newPool: func(context.Context, config.Database) (pool, error) {
@@ -157,7 +157,7 @@ func TestRunManagementInitializationFailureClosesPool(t *testing.T) {
 	sentinel := errors.New("management initialization failed")
 	p := &fakePool{}
 	deps := happyDependencies(p)
-	deps.newManagement = func(pool, config.DeliverySecurity, config.EndpointLimits, *observability.Metrics, *slog.Logger) (managementRoutes, error) {
+	deps.newManagement = func(pool, config.API, config.DeliverySecurity, config.EndpointLimits, *observability.Metrics, *slog.Logger) (managementRoutes, error) {
 		return nil, sentinel
 	}
 	deps.listen = func(string, string) (net.Listener, error) {
@@ -523,7 +523,7 @@ func TestRunExposesAPIListenerMetricsWithoutPublicRoute(t *testing.T) {
 	deps := happyDependencies(p)
 	deps.loadMetricsAddr = func() (string, error) { return "127.0.0.1:0", nil }
 	metricsSeen := make(chan *observability.Metrics, 1)
-	deps.newManagement = func(_ pool, _ config.DeliverySecurity, _ config.EndpointLimits, metrics *observability.Metrics, _ *slog.Logger) (managementRoutes, error) {
+	deps.newManagement = func(_ pool, _ config.API, _ config.DeliverySecurity, _ config.EndpointLimits, metrics *observability.Metrics, _ *slog.Logger) (managementRoutes, error) {
 		metricsSeen <- metrics
 		if metrics == nil {
 			return nil, errors.New("nil metrics registry")

@@ -85,7 +85,7 @@ func (s *Session) ensureLocked(ctx context.Context) error {
 		return nil
 	}
 	s.discardLocked()
-	conn, err := messaging.ConnectAndEnsure(ctx, s.cfg)
+	conn, err := messaging.ConnectAndVerifyPassive(ctx, s.cfg)
 	if err != nil {
 		return err
 	}

@@ -1869,12 +1869,13 @@ transitioned the Delivery and the Worker presents the matching valid fencing tok
 contract, B3 applies unchanged. The decisive distinction is whether Recovery has already performed the
 expiry transition and invalidated the old claim.
 
-**Decrypt failure (B5).** A decryption failure that happens before any HTTP call is a durable
+**Decrypt failure (B5; revised under OD-P14-07 Option 2A).** A decryption failure that happens before any HTTP call is a durable
 processing-failure disposition, not an attempt: reacquire the row lock and validate the fence, then sample
-fresh database time and read the **authoritative** `dispatch_lease_expires_at` from the locked row (never
-the caller's claim or an application clock). Check the event horizon first and the worker lease second; if
-either requires terminal disposition, persist the delivery as `expired` using the same fence, with no
-attempt row, no `attempt_count`/`dispatch_seq` change and no retry/outbox row. Otherwise persist a message
+fresh database time. Check the event horizon (`events.expires_at`); if the event has expired, persist the
+delivery as `expired` using the same fence, with no attempt row, no `attempt_count`/`dispatch_seq` change
+and no retry/outbox row. Otherwise — including when the worker lease has elapsed but the fencing token and
+`dispatch_seq` remain intact (matching B3 late-lease fencing so transient secret-provider stalls never
+permanently lose a live delivery) — persist a message
 in `deliveries.last_error` that is bounded to the existing 500-character limit after UTF-8-safe
 normalisation (no split runes) and deterministic heuristic credential scrubbing; the scrubbing is
 best-effort for structured secrets and is not a guarantee for arbitrary binary payloads. Insert no
@@ -1895,8 +1896,10 @@ one `delivery.dispatch` from the accept transaction, then one `delivery.retry` p
 | `deliveries` | 90 days | `created_at` | removed with their parent event |
 | `delivery_attempts` | 90 days (inherits) | `started_at` | must be purged **before** `deliveries` |
 | `outbox_messages` | short, e.g. 7 days | `created_at` | queue table, not history; no product reason to keep 90 days of published rows (U2) |
+| `delivery_retry_requests` | **72 hours** | `expires_at` / `created_at` | manual-retry idempotency window (Phase 10 / OD-P14-06) |
 | `idempotency_records` | **72 hours** (U4 approved) | `expires_at` | deleted independently of event history; a delete here must never touch `events` (requirement 7). **U43 approved** the job: `worker` ticker, 500 per batch, 1-minute interval, at most 5 batches per tick, one transaction per batch (§4.13.4) |
-| `audit_logs` | separate policy, proposed ≥ 365 days | `occurred_at` | compliance retention is a product decision (U2) |
+| `endpoints.secret_encrypted` (soft-deleted) | **30-day grace** (Phase 14 owner-approved) | `deleted_at` | scrubbed to `''` by `cmd/retention-purge` only after `deleted_at <= now - 30d` AND zero live/leased deliveries or active outbox rows; immutable `deliveries.secret_encrypted` snapshots remain preserved for 90 days |
+| `audit_logs` | separate policy, proposed ≥ 365 days | `occurred_at` | compliance retention is a product decision (U2); preserved untouched by `cmd/retention-purge` |
 
 The two windows are deliberately unrelated: a key expires and becomes reusable three days after it was
 used, while the event it produced remains queryable for the full 90 days. That asymmetry is the reason

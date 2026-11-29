@@ -390,7 +390,7 @@ const reapSelectSQL = `
 SELECT id::text, attempts, available_at, locked_at, lease_token::text
   FROM outbox_messages
  WHERE status = 'publishing'
-   AND locked_at + ($1::bigint * interval '1 microsecond') <= clock_timestamp()
+   AND locked_at <= clock_timestamp() - ($1::bigint * interval '1 microsecond')
  ORDER BY locked_at, id
  FOR UPDATE SKIP LOCKED
  LIMIT $2`

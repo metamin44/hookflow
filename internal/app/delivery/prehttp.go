@@ -146,13 +146,10 @@ func (s *Store) RecordPreHTTPFailure(ctx context.Context, claim Claim, opts PreH
 	}
 
 	if opts.Reason.Transient() {
-		if locked.leaseExpired(t) {
-			result, err := s.expirePreHTTPFailure(ctx, tx, claim, t, diagnostic, "worker lease expired")
-			if result.AckEligible {
-				result.Reason = opts.Reason
-			}
-			return result, err
-		}
+		// OD-P14-07 (GAP-12 / B5 Option 2A): only events.expires_at (checked
+		// above) determines permanent expiry. An expired worker lease whose
+		// fencing token and dispatch_seq remain intact schedules a paced retry
+		// rather than permanently losing a live delivery.
 		return s.recordPacedPreHTTPFailure(ctx, tx, claim, locked, opts, diagnostic, t)
 	}
 

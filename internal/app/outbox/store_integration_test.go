@@ -771,3 +771,84 @@ func TestReleaseUnpublishedAndReapUpdatedAtIntegration(t *testing.T) {
 		t.Fatalf("updated_at=%s was not sampled time before future available_at=%s", updatedAt, availableAt)
 	}
 }
+
+func TestReapExpiredSargableBoundaryAndOrderIntegration(t *testing.T) {
+	f := newPublisherFixture(t)
+	store := NewStore(f.pool, testLogger())
+	ctx := context.Background()
+
+	// Seed 4 outbox rows: 2 expired publishing (distinct locked_at), 1 active unexpired publishing, 1 published.
+	oldExpiredID := f.insertOutbox(t, 1, "pending", 0, time.Now().Add(-time.Minute), "")
+	newExpiredID := f.insertOutbox(t, 2, "pending", 0, time.Now().Add(-time.Minute), "")
+	activeID := f.insertOutbox(t, 3, "pending", 0, time.Now().Add(-time.Minute), "")
+	publishedID := f.insertOutbox(t, 4, "pending", 0, time.Now().Add(-time.Minute), "")
+
+	if _, err := f.pool.Exec(ctx,
+		`UPDATE outbox_messages SET status = 'published', published_at = now() WHERE id = $1::uuid`, publishedID,
+	); err != nil {
+		t.Fatalf("mark published row: %v", err)
+	}
+
+	claims, err := store.Claim(ctx, ClaimOptions{
+		BatchSize: 10, MaxClaims: 3, LeaseDuration: time.Minute,
+		ProcessID: "reap-order-test", NewToken: RandomToken,
+	})
+	if err != nil || len(claims) != 3 {
+		t.Fatalf("Claim() = (%d claims, %v), want 3", len(claims), err)
+	}
+
+	if _, err := f.pool.Exec(ctx,
+		`UPDATE outbox_messages SET locked_at = now() - interval '10 minutes' WHERE id = $1::uuid`, oldExpiredID,
+	); err != nil {
+		t.Fatalf("age oldExpiredID: %v", err)
+	}
+	if _, err := f.pool.Exec(ctx,
+		`UPDATE outbox_messages SET locked_at = now() - interval '3 minutes' WHERE id = $1::uuid`, newExpiredID,
+	); err != nil {
+		t.Fatalf("age newExpiredID: %v", err)
+	}
+	if _, err := f.pool.Exec(ctx,
+		`UPDATE outbox_messages SET locked_at = now() - interval '10 seconds' WHERE id = $1::uuid`, activeID,
+	); err != nil {
+		t.Fatalf("set activeID locked_at: %v", err)
+	}
+
+	// BatchSize=1 must pick oldest locked_at first (oldExpiredID) and leave newExpiredID publishing.
+	first, err := store.ReapExpired(ctx, ReapOptions{
+		BatchSize: 1, MaxClaims: 3, LeaseDuration: time.Minute,
+		Backoff: func(int) (time.Duration, error) { return time.Minute, nil },
+	})
+	if err != nil {
+		t.Fatalf("first ReapExpired() error: %v", err)
+	}
+	if len(first.Reaped) != 1 || first.Reaped[0].Status != "pending" {
+		t.Fatalf("first ReapExpired() = %+v, want 1 pending", first.Reaped)
+	}
+	if row := f.readOutbox(t, oldExpiredID); row.status != "pending" {
+		t.Fatalf("oldest expired row was not reaped first: %+v", row)
+	}
+	if row := f.readOutbox(t, newExpiredID); row.status != "publishing" {
+		t.Fatalf("newer expired row should still be publishing after BatchSize=1: %+v", row)
+	}
+
+	// Next call picks newExpiredID and leaves activeID & publishedID untouched.
+	second, err := store.ReapExpired(ctx, ReapOptions{
+		BatchSize: 10, MaxClaims: 3, LeaseDuration: time.Minute,
+		Backoff: func(int) (time.Duration, error) { return time.Minute, nil },
+	})
+	if err != nil {
+		t.Fatalf("second ReapExpired() error: %v", err)
+	}
+	if len(second.Reaped) != 1 || second.Reaped[0].Status != "pending" {
+		t.Fatalf("second ReapExpired() = %+v, want 1 pending", second.Reaped)
+	}
+	if row := f.readOutbox(t, newExpiredID); row.status != "pending" {
+		t.Fatalf("second expired row was not reaped: %+v", row)
+	}
+	if row := f.readOutbox(t, activeID); row.status != "publishing" {
+		t.Fatalf("unexpired active row was reaped: %+v", row)
+	}
+	if row := f.readOutbox(t, publishedID); row.status != "published" {
+		t.Fatalf("published row changed: %+v", row)
+	}
+}

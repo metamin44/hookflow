@@ -43,7 +43,7 @@ type dependencies struct {
 	loadMetricsAddr func() (string, error)
 	newPool         func(context.Context, config.Database) (pool, error)
 	newRelay        func(context.Context, pool, config.Publisher, config.RabbitMQ, string, *slog.Logger, *observability.Metrics) (relayRuntime, error)
-	startMetrics    func(context.Context, string, *observability.Metrics, *slog.Logger) (metricsServer, error)
+	startMetrics    func(context.Context, string, *observability.Metrics, func(context.Context) error, *slog.Logger) (metricsServer, error)
 	logOutput       io.Writer
 	shutdownTimeout time.Duration
 	onStarted       func()
@@ -78,8 +78,8 @@ func defaultDependencies() dependencies {
 			}
 			return relay, nil
 		},
-		startMetrics: func(ctx context.Context, address string, metrics *observability.Metrics, logger *slog.Logger) (metricsServer, error) {
-			return observability.StartServer(ctx, address, metrics, logger)
+		startMetrics: func(ctx context.Context, address string, metrics *observability.Metrics, readiness func(context.Context) error, logger *slog.Logger) (metricsServer, error) {
+			return observability.StartOperationalServer(ctx, address, metrics, readiness, logger)
 		},
 		logOutput: os.Stdout, shutdownTimeout: defaultShutdownTimeout,
 	}
@@ -179,7 +179,13 @@ func run(ctx context.Context, deps dependencies) (runErr error) {
 		return fmt.Errorf("initialize publisher runtime: %w", err)
 	}
 	if metricsAddr != "" {
-		metricsHandle, err = deps.startMetrics(ctx, metricsAddr, metrics, logger)
+		pubReadiness := func(probeCtx context.Context) error {
+			if metrics.Get("hookflow_publisher_ready") != 1 {
+				return errors.New("publisher broker session not ready")
+			}
+			return db.Ping(probeCtx)
+		}
+		metricsHandle, err = deps.startMetrics(ctx, metricsAddr, metrics, pubReadiness, logger)
 		if err != nil {
 			return err
 		}

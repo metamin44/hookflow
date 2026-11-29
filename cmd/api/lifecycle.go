@@ -53,7 +53,7 @@ type dependencies struct {
 	loadEndpointLimits   func() (config.EndpointLimits, error)
 	loadMetricsAddr      func() (string, error)
 	newPool              func(context.Context, config.Database) (pool, error)
-	newManagement        func(pool, config.DeliverySecurity, config.EndpointLimits, *observability.Metrics, *slog.Logger) (managementRoutes, error)
+	newManagement        func(pool, config.API, config.DeliverySecurity, config.EndpointLimits, *observability.Metrics, *slog.Logger) (managementRoutes, error)
 	listen               func(network, address string) (net.Listener, error)
 	startMetrics         func(context.Context, string, *observability.Metrics, *slog.Logger) (metricsServer, error)
 	logOutput            io.Writer
@@ -84,17 +84,21 @@ func defaultDependencies() dependencies {
 
 // defaultManagementRoutes builds the Phase 6 management handler from the
 // existing pool, the development file provider and the endpoint ceiling.
-func defaultManagementRoutes(p pool, security config.DeliverySecurity, limits config.EndpointLimits, metrics *observability.Metrics, logger *slog.Logger) (managementRoutes, error) {
+func defaultManagementRoutes(p pool, apiCfg config.API, security config.DeliverySecurity, limits config.EndpointLimits, metrics *observability.Metrics, logger *slog.Logger) (managementRoutes, error) {
 	rawPool, ok := p.(interface{ Raw() *pgxpool.Pool })
 	if !ok {
 		return nil, errors.New("management routes require the PostgreSQL pool")
 	}
-	provider, err := kek.NewFileProvider(security.KeyringPath, security.CurrentKID, kek.FileOptions{AllowedKIDs: security.AllowedKIDs})
+	provider, err := kek.NewProvider(kek.FactoryConfig{
+		Mode:             string(security.Mode),
+		Provider:         security.Provider,
+		KeyringPath:      security.KeyringPath,
+		CurrentKID:       security.CurrentKID,
+		AllowedKIDs:      security.AllowedKIDs,
+		AllowedProviders: security.AllowedProviders,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("initialize secret provider: %w", err)
-	}
-	if err := provider.ValidateKIDs(security.AllowedKIDs); err != nil {
-		return nil, fmt.Errorf("validate secret keyring: %w", err)
 	}
 	service, err := management.NewService(rawPool.Raw(), provider, limits.MaxActivePerOrganization, logger, secrets.DefaultReader())
 	if err != nil {
@@ -104,6 +108,11 @@ func defaultManagementRoutes(p pool, security config.DeliverySecurity, limits co
 	if err != nil {
 		return nil, err
 	}
+	if apiCfg.AuthCacheTTL > 0 {
+		if err := authenticator.EnablePositiveCache(apiCfg.AuthCacheTTL); err != nil {
+			return nil, fmt.Errorf("configure auth cache: %w", err)
+		}
+	}
 	ingester, err := eventapp.NewService(rawPool.Raw(), eventapp.Options{Metrics: metrics, Logger: logger})
 	if err != nil {
 		return nil, err
@@ -111,6 +120,9 @@ func defaultManagementRoutes(p pool, security config.DeliverySecurity, limits co
 	handler, err := management.NewHandler(service, authenticator, ingester, logger)
 	if err != nil {
 		return nil, err
+	}
+	if apiCfg.RateLimit.Enabled {
+		handler.SetRateLimiter(management.NewRateLimiter(apiCfg.RateLimit, metrics))
 	}
 	return handler.Register, nil
 }
@@ -212,7 +224,7 @@ func run(ctx context.Context, deps dependencies) error {
 
 	logger.Info("PostgreSQL pool initialized")
 
-	routes, err := deps.newManagement(dbPool, startup.security, startup.limits, metrics, logger)
+	routes, err := deps.newManagement(dbPool, startup.api, startup.security, startup.limits, metrics, logger)
 	if err != nil {
 		logger.Error("management route initialization failed", "error", err)
 		return fmt.Errorf("initialize management routes: %w", err)

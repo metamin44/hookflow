@@ -458,6 +458,7 @@ jobs:
           --health-timeout 10s
           --health-retries 30
     env:
+      HOOKFLOW_DEPLOYMENT_MODE: development
       HOOKFLOW_DB_NAME: hookflow_ci
       HOOKFLOW_DB_USER: hookflow
       HOOKFLOW_DB_PASSWORD: hookflow-ci-postgres
@@ -478,6 +479,10 @@ jobs:
           cache-dependency-path: go.sum
       - name: Apply migrations
         run: go run ./cmd/migrate up
+      - name: Bootstrap RabbitMQ topology
+        run: |
+          go run ./cmd/broker-bootstrap apply
+          go run ./cmd/broker-bootstrap verify
       - name: Integration tests (no skipped gates)
         env:
           INTEGRATION_RACE: ${{ matrix.race }}
@@ -507,9 +512,19 @@ jobs:
           PY
       - name: Prove down and up migrations
         run: |
-          go run ./cmd/migrate down 14
+          set -euo pipefail
+          up_count=$(find db/migrations -maxdepth 1 -type f -name '*.up.sql' | wc -l | tr -d ' ')
+          down_count=$(find db/migrations -maxdepth 1 -type f -name '*.down.sql' | wc -l | tr -d ' ')
+          if [ "$up_count" -eq 0 ] || [ "$up_count" -ne "$down_count" ]; then
+            echo "Migration pair mismatch: up=$up_count down=$down_count" >&2
+            exit 1
+          fi
+          go run ./cmd/migrate down "$down_count"
           go run ./cmd/migrate up
-          go run ./cmd/migrate version
+          version_output="$(go run ./cmd/migrate version)"
+          printf '%s\n' "$version_output"
+          grep -qx "version: $up_count" <<<"$version_output"
+          grep -qx "dirty: false" <<<"$version_output"
 
   race:
     name: Race detector (unit)

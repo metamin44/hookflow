@@ -14,6 +14,7 @@ import (
 
 	"github.com/metamin44/hookflow/internal/platform/config"
 	"github.com/metamin44/hookflow/internal/platform/kek"
+	"github.com/metamin44/hookflow/internal/platform/messaging"
 )
 
 // testIntegrationSecurity writes a development keyring outside any repository
@@ -48,11 +49,27 @@ func testIntegrationSecurity(t *testing.T) config.DeliverySecurity {
 }
 
 func TestWorkerIntegrationStartupAndShutdown(t *testing.T) {
-	if _, err := config.LoadRabbitMQ(); err != nil {
+	rabbitCfg, err := config.LoadRabbitMQ()
+	if err != nil {
 		t.Skipf("integration RabbitMQ configuration unavailable: %v", err)
 	}
+	if rabbitCfg.ManagementURL != "" {
+		bootCtx, bootCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		conn, bootErr := messaging.ConnectAndEnsure(bootCtx, rabbitCfg)
+		bootCancel()
+		if bootErr != nil {
+			t.Fatalf("bootstrap RabbitMQ topology: %v", bootErr)
+		}
+		_ = messaging.CloseChannelAndConnection(conn, nil, rabbitCfg.ConnectTimeout)
+	}
+	// Prove cmd/worker starts and runs with AMQP-only passive verification and
+	// no management URL configured.
+	runtimeRabbitCfg := rabbitCfg
+	runtimeRabbitCfg.ManagementURL = ""
+
 	security := testIntegrationSecurity(t)
 	deps := defaultDependencies()
+	deps.loadRabbitMQ = func() (config.RabbitMQ, error) { return runtimeRabbitCfg, nil }
 	deps.loadWorkerConfig = func() (config.Worker, error) {
 		return config.Worker{IdempotencySweep: config.IdempotencySweep{BatchSize: 1, Interval: time.Hour, MaxBatchesPerTick: 1}}, nil
 	}

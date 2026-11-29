@@ -3,6 +3,7 @@ package management
 import (
 	"errors"
 	"net/http"
+	"strconv"
 )
 
 // HTTPError is a stable API rejection rendered as RFC 9457 Problem Details.
@@ -86,6 +87,20 @@ func providerUnavailable() *HTTPError {
 		Status: http.StatusServiceUnavailable,
 		Code:   "secret_provider_unavailable",
 		Detail: "the secret provider is temporarily unavailable",
+	}
+}
+
+func tooManyRequests(retryAfterSeconds int) *HTTPError {
+	if retryAfterSeconds < 1 {
+		retryAfterSeconds = 1
+	}
+	return &HTTPError{
+		Status: http.StatusTooManyRequests,
+		Code:   "rate_limit_exceeded",
+		Detail: "rate limit exceeded; retry after the indicated delay",
+		Headers: map[string]string{
+			"Retry-After": strconv.Itoa(retryAfterSeconds),
+		},
 	}
 }
 

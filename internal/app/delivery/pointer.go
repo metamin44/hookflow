@@ -428,7 +428,7 @@ SELECT d.event_id::text, d.endpoint_id::text, d.dispatch_seq, d.state,
   JOIN events e ON e.organization_id = d.organization_id AND e.id = d.event_id
  WHERE d.organization_id = $1::uuid
    AND d.id = $2::uuid
- FOR UPDATE OF d, e`
+ FOR UPDATE OF d`
 
 // PrepareHTTP revalidates the claim against fresh locked state and enforces the
 // pre-HTTP fixed-lease budget. It performs no mutations and starts no HTTP.

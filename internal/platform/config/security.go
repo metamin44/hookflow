@@ -56,11 +56,13 @@ func (s DeliverySecurity) Validate() error {
 	if err := s.validateProviderSelection(); err != nil {
 		return err
 	}
-	if s.KeyringPath == "" {
-		return errors.New("secret keyring path is required")
-	}
-	if !filepath.IsAbs(s.KeyringPath) || strings.ContainsAny(s.KeyringPath, "\x00\r\n") {
-		return errors.New("secret keyring path must be an absolute native path without control characters")
+	if s.Provider == kek.ProviderLocalFile {
+		if s.KeyringPath == "" {
+			return errors.New("secret keyring path is required")
+		}
+		if !filepath.IsAbs(s.KeyringPath) || strings.ContainsAny(s.KeyringPath, "\x00\r\n") {
+			return errors.New("secret keyring path must be an absolute native path without control characters")
+		}
 	}
 	if s.CurrentKID == "" {
 		return errors.New("secret current kid is required")
@@ -145,6 +147,22 @@ func (s DeliverySecurity) AllowsKID(kid string) bool {
 // UnsignedAllowed reports whether an empty stored secret may be sent unsigned.
 func (s DeliverySecurity) UnsignedAllowed() bool {
 	return s.Mode == ModeDevelopment && s.AllowUnsignedDelivery
+}
+
+// LoadDeploymentMode reads and validates HOOKFLOW_DEPLOYMENT_MODE from the
+// process environment. Missing or unknown values fail closed.
+func LoadDeploymentMode() (DeploymentMode, error) {
+	return loadDeploymentMode(os.LookupEnv)
+}
+
+func loadDeploymentMode(getenv func(string) (string, bool)) (DeploymentMode, error) {
+	mode := DeploymentMode(strings.TrimSpace(getenvValue(getenv, EnvDeploymentMode)))
+	switch mode {
+	case ModeDevelopment, ModeProduction:
+		return mode, nil
+	default:
+		return "", fmt.Errorf("%s must be %s or %s", EnvDeploymentMode, ModeDevelopment, ModeProduction)
+	}
 }
 
 // LoadDeliverySecurity reads and validates the delivery security configuration.

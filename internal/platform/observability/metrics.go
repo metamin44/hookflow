@@ -31,6 +31,20 @@ func (m *Metrics) Set(name string, value int64) {
 	m.counter(name).Store(value)
 }
 
+// Get returns the current integer value of a metric (0 if unset or nil).
+func (m *Metrics) Get(name string) int64 {
+	if m == nil {
+		return 0
+	}
+	m.mu.RLock()
+	value, exists := m.values[name]
+	m.mu.RUnlock()
+	if !exists {
+		return 0
+	}
+	return value.Load()
+}
+
 // Add adds to a counter or gauge.
 func (m *Metrics) Add(name string, delta int64) {
 	if m == nil {
@@ -81,7 +95,8 @@ func (m *Metrics) render() string {
 	var out strings.Builder
 	for _, name := range names {
 		kind := "counter"
-		if strings.HasSuffix(name, "_in_flight") || strings.HasSuffix(name, "_ready") || strings.HasSuffix(name, "_depth") {
+		if strings.HasSuffix(name, "_in_flight") || strings.HasSuffix(name, "_ready") ||
+			strings.HasSuffix(name, "_depth") || strings.HasSuffix(name, "_conns") {
 			kind = "gauge"
 		}
 		fmt.Fprintf(&out, "# TYPE %s %s\n%s %d\n", name, kind, name, values[name].Load())

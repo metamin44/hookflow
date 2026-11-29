@@ -544,6 +544,94 @@ func TestOperationalLatencySampleIsBounded(t *testing.T) {
 	}
 }
 
+func TestOperationalEndpointHealthLateralLimitAndTieBreaking(t *testing.T) {
+	f := newMgmtFixture(t, mgmtOptions{})
+	f.cleanupOrgRows(f.orgID)
+
+	winFrom := time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
+	winTo := winFrom.Add(time.Hour)
+
+	epTie := mustID(t)
+	epInProgress := mustID(t)
+	f.seedEndpoint(f.orgID, epTie, "ep-tie")
+	f.seedEndpoint(f.orgID, epInProgress, "ep-in-progress")
+
+	// Fixed deterministic UUIDs to verify id DESC tie-breaking when completed_at is identical.
+	okLowID := "019a0000-0000-7000-8000-000000000401"
+	okHighID := "019a0000-0000-7000-8000-000000000402"
+	failLowID := "019a0000-0000-7000-8000-000000000403"
+	failHighID := "019a0000-0000-7000-8000-000000000404"
+	outsideID := "019a0000-0000-7000-8000-000000000405"
+	pendingID := "019a0000-0000-7000-8000-000000000406"
+
+	seedOne := func(delID, epID, state string, createdAt time.Time, completedAt *time.Time) {
+		evID := mustID(t)
+		f.seedEvent(f.orgID, evID, "ops.lateral", createdAt, `{"ok":true}`, 1)
+		var next *time.Time
+		if state == "pending" || state == "retrying" {
+			next = ptr(createdAt.Add(time.Minute))
+		}
+		f.seedDelivery(f.orgID, seedDelivery{
+			ID: delID, EventID: evID, EndpointID: epID,
+			State: state, CreatedAt: createdAt, CompletedAt: completedAt,
+			NextAttemptAt: next, Generation: 1,
+		})
+	}
+
+	okAt := winFrom.Add(20 * time.Minute)
+	failAt := winFrom.Add(30 * time.Minute)
+	seedOne(okLowID, epTie, "succeeded", winFrom.Add(5*time.Minute), ptr(okAt))
+	seedOne(okHighID, epTie, "succeeded", winFrom.Add(6*time.Minute), ptr(okAt))
+	seedOne(failLowID, epTie, "failed", winFrom.Add(7*time.Minute), ptr(failAt))
+	seedOne(failHighID, epTie, "failed", winFrom.Add(8*time.Minute), ptr(failAt))
+	// Newer failed delivery created AFTER winTo must NOT leak into window-scoped last_failed_*.
+	seedOne(outsideID, epTie, "failed", winTo.Add(5*time.Minute), ptr(winTo.Add(10*time.Minute)))
+	// Endpoint with only pending work must report NULL last_succeeded_* and last_failed_*.
+	seedOne(pendingID, epInProgress, "pending", winFrom.Add(10*time.Minute), nil)
+
+	ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
+	defer cancel()
+	rows, truncated, err := operations.ReadEndpoints(ctx, f.pool, f.orgID, operations.Window{From: winFrom, To: winTo}, 10)
+	if err != nil {
+		t.Fatalf("ReadEndpoints() error: %v", err)
+	}
+	if truncated || len(rows) != 2 {
+		t.Fatalf("ReadEndpoints() = (%d rows, truncated=%t), want (2, false)", len(rows), truncated)
+	}
+
+	byID := make(map[string]operations.EndpointHealth, len(rows))
+	for _, r := range rows {
+		byID[r.ID] = r
+	}
+
+	tie := byID[epTie]
+	if tie.Succeeded != 2 || tie.Failed != 2 || tie.Deliveries != 4 {
+		t.Fatalf("epTie counts = %+v, want total=4 succeeded=2 failed=2", tie)
+	}
+	if tie.LastSucceededDeliveryID == nil || *tie.LastSucceededDeliveryID != okHighID {
+		t.Fatalf("LastSucceededDeliveryID = %v, want %s", tie.LastSucceededDeliveryID, okHighID)
+	}
+	if tie.LastSucceededAt == nil || !tie.LastSucceededAt.Equal(okAt) {
+		t.Fatalf("LastSucceededAt = %v, want %s", tie.LastSucceededAt, okAt)
+	}
+	if tie.LastFailedDeliveryID == nil || *tie.LastFailedDeliveryID != failHighID {
+		t.Fatalf("LastFailedDeliveryID = %v, want %s (must exclude outside-window %s)", tie.LastFailedDeliveryID, failHighID, outsideID)
+	}
+	if tie.LastFailedAt == nil || !tie.LastFailedAt.Equal(failAt) {
+		t.Fatalf("LastFailedAt = %v, want %s", tie.LastFailedAt, failAt)
+	}
+	// Trailing streak is across all time (3 failed after the 2 succeeded).
+	if tie.ConsecutiveFailures != 3 {
+		t.Fatalf("epTie ConsecutiveFailures = %d, want 3", tie.ConsecutiveFailures)
+	}
+
+	prog := byID[epInProgress]
+	if prog.InProgress != 1 || prog.LastSucceededAt != nil || prog.LastSucceededDeliveryID != nil ||
+		prog.LastFailedAt != nil || prog.LastFailedDeliveryID != nil {
+		t.Fatalf("epInProgress unexpected last_* values: %+v", prog)
+	}
+}
+
 func assertCountsDoc(t *testing.T, label string, got operationsCountsDoc, want operationsCountsDoc) {
 	t.Helper()
 	if got.Total != want.Total || got.Initial != want.Initial || got.Retry != want.Retry ||

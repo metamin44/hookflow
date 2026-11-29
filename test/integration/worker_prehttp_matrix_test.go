@@ -398,7 +398,7 @@ func TestWorkerPreHTTPDispositionMatrixIntegration(t *testing.T) {
 			wantReasonMetric: "hookflow_worker_expired_total", wantReasonValue: 1,
 		},
 		{
-			name: "worker lease expiry during resolution expires the delivery",
+			name: "worker lease expiry during resolution paces retry while event is live",
 			secret: func(t *testing.T, f *fixture) string {
 				return f.sealSecret(t, []byte("integration-webhook-secret-0123456789"))
 			},
@@ -414,9 +414,9 @@ func TestWorkerPreHTTPDispositionMatrixIntegration(t *testing.T) {
 					return nil, fmt.Errorf("%w: simulated outage after lease loss", kek.ErrTransient)
 				}}
 			},
-			wantHTTP: 0, wantState: "expired", wantAttemptRows: 0, wantAttemptCount: 0,
-			wantCompleted: true, wantNextAttempt: false, wantLeaseCleared: true,
-			wantDispatchSeq: 1, wantOutboxRows: 1, wantAck: 1,
+			wantHTTP: 0, wantState: "pending", wantAttemptRows: 0, wantAttemptCount: 0,
+			wantCompleted: false, wantNextAttempt: true, wantLeaseCleared: true,
+			wantDispatchSeq: 2, wantOutboxRows: 2, wantAck: 1,
 			wantReasonMetric: "hookflow_worker_secret_unavailable_total", wantReasonValue: 1,
 			wantLastErrorMessage: "temporarily unavailable",
 		},

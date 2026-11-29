@@ -82,7 +82,7 @@ type dependencies struct {
 	newSweeper         func(pool, config.IdempotencySweep, *slog.Logger) component
 	newRecovery        func(pool, config.Recovery, *slog.Logger) component
 	newConsumer        func(context.Context, pool, config.DeliveryWorker, config.DeliverySecurity, kek.Provider, config.RabbitMQ, *slog.Logger, *observability.Metrics) (consumerComponent, error)
-	startMetrics       func(context.Context, string, *observability.Metrics, *slog.Logger) (metricsServer, error)
+	startMetrics       func(context.Context, string, *observability.Metrics, func(context.Context) error, *slog.Logger) (metricsServer, error)
 	logOutput          io.Writer
 	shutdownTimeout    time.Duration
 	onStarted          func()
@@ -98,14 +98,14 @@ func defaultDependencies() dependencies {
 			return database.NewPoolWithSize(ctx, cfg, size)
 		},
 		newProvider: func(security config.DeliverySecurity) (kek.Provider, error) {
-			provider, err := kek.NewFileProvider(security.KeyringPath, security.CurrentKID, kek.FileOptions{AllowedKIDs: security.AllowedKIDs})
-			if err != nil {
-				return nil, err
-			}
-			if err := provider.ValidateKIDs(security.AllowedKIDs); err != nil {
-				return nil, err
-			}
-			return provider, nil
+			return kek.NewProvider(kek.FactoryConfig{
+				Mode:             string(security.Mode),
+				Provider:         security.Provider,
+				KeyringPath:      security.KeyringPath,
+				CurrentKID:       security.CurrentKID,
+				AllowedKIDs:      security.AllowedKIDs,
+				AllowedProviders: security.AllowedProviders,
+			})
 		},
 		newSweeper: func(db pool, cfg config.IdempotencySweep, logger *slog.Logger) component {
 			return idempotency.NewSweeper(idempotency.NewPostgresStore(db.Raw()), idempotency.Options{
@@ -161,8 +161,8 @@ func defaultDependencies() dependencies {
 			}
 			return consumer, nil
 		},
-		startMetrics: func(ctx context.Context, address string, metrics *observability.Metrics, logger *slog.Logger) (metricsServer, error) {
-			return observability.StartServer(ctx, address, metrics, logger)
+		startMetrics: func(ctx context.Context, address string, metrics *observability.Metrics, readiness func(context.Context) error, logger *slog.Logger) (metricsServer, error) {
+			return observability.StartOperationalServer(ctx, address, metrics, readiness, logger)
 		},
 		logOutput: os.Stdout,
 	}
@@ -293,11 +293,11 @@ func loadProcessConfig(deps dependencies) (processConfig, error) {
 
 // startOptionalMetrics starts the metrics listener only when an address is
 // configured.
-func startOptionalMetrics(ctx context.Context, deps dependencies, address string, metrics *observability.Metrics, logger *slog.Logger) (metricsServer, error) {
+func startOptionalMetrics(ctx context.Context, deps dependencies, address string, metrics *observability.Metrics, readiness func(context.Context) error, logger *slog.Logger) (metricsServer, error) {
 	if address == "" {
 		return nil, nil
 	}
-	return deps.startMetrics(ctx, address, metrics, logger)
+	return deps.startMetrics(ctx, address, metrics, readiness, logger)
 }
 
 func run(ctx context.Context, deps dependencies) (runErr error) {
@@ -341,7 +341,13 @@ func run(ctx context.Context, deps dependencies) (runErr error) {
 	cancelStartup()
 	sweeper := deps.newSweeper(db, startup.workerCfg.IdempotencySweep, logger)
 	recoveryRunner := deps.newRecovery(db, startup.recoveryCfg, logger)
-	metricsHandle, err = startOptionalMetrics(ctx, deps, startup.metricsAddr, metrics, logger)
+	workerReadiness := func(probeCtx context.Context) error {
+		if metrics.Get("hookflow_worker_ready") != 1 {
+			return errors.New("worker consumer not ready")
+		}
+		return db.Ping(probeCtx)
+	}
+	metricsHandle, err = startOptionalMetrics(ctx, deps, startup.metricsAddr, metrics, workerReadiness, logger)
 	if err != nil {
 		return err
 	}

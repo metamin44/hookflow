@@ -67,11 +67,13 @@ func (r *Runtime) resolveSecret(ctx context.Context, claim delivery.Claim, prepa
 
 	resolveCtx, cancel := context.WithTimeout(ctx, r.cfg.SecretResolutionBudget)
 	defer cancel()
+	r.metrics.Add("hookflow_kek_unwrap_total", 1)
 	dek, err := r.provider.Unwrap(resolveCtx,
 		kek.Wrapped{KID: envelope.KID, Provider: envelope.Provider, Blob: envelope.WrappedDEK},
 		kek.Context{OrganizationID: organizationID, EndpointID: endpointID},
 	)
 	if err != nil {
+		r.metrics.Add("hookflow_kek_unwrap_errors_total", 1)
 		if resolveCtx.Err() != nil || kek.IsTransient(err) {
 			return nil, &preHTTPFailure{
 				reason:  delivery.ReasonSecretUnavailable,

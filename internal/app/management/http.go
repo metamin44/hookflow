@@ -33,8 +33,14 @@ type Handler struct {
 	service *Service
 	auth    *Authenticator
 	events  EventAcceptor
+	limiter *RateLimiter
 	logger  *slog.Logger
 	mux     *http.ServeMux
+}
+
+// SetRateLimiter attaches an optional bounded per-replica rate limiter.
+func (h *Handler) SetRateLimiter(limiter *RateLimiter) {
+	h.limiter = limiter
 }
 
 // NewHandler builds the management HTTP handler.
@@ -422,10 +428,23 @@ func (h *Handler) unknownRoute(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) authenticate(w http.ResponseWriter, r *http.Request) (Identity, apikey.Set, bool) {
+	if h.limiter != nil {
+		if allowed, retryAfter := h.limiter.AllowPreAuth(r); !allowed {
+			h.writeError(w, r, tooManyRequests(retryAfter))
+			return Identity{}, apikey.Set{}, false
+		}
+	}
 	identity, scopes, err := h.auth.Authenticate(r.Context(), r.Header.Get("Authorization"))
 	if err != nil {
 		h.writeError(w, r, err)
 		return Identity{}, apikey.Set{}, false
+	}
+	if h.limiter != nil {
+		isIngest := r.Method == http.MethodPost && r.URL.Path == eventsPath
+		if allowed, retryAfter := h.limiter.AllowOrganization(identity.OrganizationID, isIngest); !allowed {
+			h.writeError(w, r, tooManyRequests(retryAfter))
+			return Identity{}, apikey.Set{}, false
+		}
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	return identity, scopes, true

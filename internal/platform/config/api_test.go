@@ -3,6 +3,7 @@ package config
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestLoadAPIDefault(t *testing.T) {
@@ -111,5 +112,51 @@ func TestLoadDoesNotReadAPIAddr(t *testing.T) {
 	}
 	if cfg.Database.Port != 5433 {
 		t.Fatalf("database port = %d", cfg.Database.Port)
+	}
+}
+
+func TestLoadAPIRateLimitTrustedProxiesAndAuthCache(t *testing.T) {
+	// Defaults: rate limiting enabled, zero auth cache, no trusted proxies.
+	cfg, err := loadAPI(lookupFrom(map[string]string{}))
+	if err != nil {
+		t.Fatalf("loadAPI() defaults error: %v", err)
+	}
+	if !cfg.RateLimit.Enabled || cfg.RateLimit.PreAuthRPS != 20 || cfg.RateLimit.IngestOrgRPS != 100 ||
+		cfg.RateLimit.ManagementOrgRPS != 30 || cfg.RateLimit.MaxEntries != 10000 ||
+		len(cfg.RateLimit.TrustedProxyCIDRs) != 0 || cfg.AuthCacheTTL != 0 {
+		t.Fatalf("unexpected API defaults: %+v", cfg)
+	}
+
+	// Valid overrides including opt-in 30s auth cache and trusted proxy CIDRs.
+	env := map[string]string{
+		EnvAPIRateLimitEnabled:    "true",
+		EnvAPIPreAuthRPS:          "10",
+		EnvAPIPreAuthBurst:        "15",
+		EnvAPIIngestOrgRPS:        "50",
+		EnvAPIIngestOrgBurst:      "75",
+		EnvAPIManagementOrgRPS:    "15",
+		EnvAPIManagementOrgBurst:  "25",
+		EnvAPIRateLimitMaxEntries: "500",
+		EnvAPITrustedProxyCIDRs:   "10.0.0.0/8, fd00::/8",
+		EnvAPIAuthCacheTTL:        "30s",
+	}
+	cfg, err = loadAPI(lookupFrom(env))
+	if err != nil {
+		t.Fatalf("loadAPI() overrides error: %v", err)
+	}
+	if cfg.AuthCacheTTL != 30*time.Second || len(cfg.RateLimit.TrustedProxyCIDRs) != 2 || cfg.RateLimit.MaxEntries != 500 {
+		t.Fatalf("unexpected overrides: %+v", cfg)
+	}
+
+	// Auth cache TTL > 30s must fail closed.
+	if _, err := loadAPI(lookupFrom(map[string]string{EnvAPIAuthCacheTTL: "31s"})); err == nil {
+		t.Fatal("accepted AuthCacheTTL > 30s")
+	}
+	if _, err := loadAPI(lookupFrom(map[string]string{EnvAPIAuthCacheTTL: "-1s"})); err == nil {
+		t.Fatal("accepted negative AuthCacheTTL")
+	}
+	// Invalid CIDR must fail closed.
+	if _, err := loadAPI(lookupFrom(map[string]string{EnvAPITrustedProxyCIDRs: "not-a-cidr"})); err == nil {
+		t.Fatal("accepted invalid trusted proxy CIDR")
 	}
 }

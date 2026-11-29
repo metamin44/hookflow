@@ -241,7 +241,7 @@ func TestPreHTTPTransientFailureNearExpiryCreatesNoDispatchIntegration(t *testin
 	}
 }
 
-func TestPreHTTPTransientFailureWithExpiredLeaseExpiresIntegration(t *testing.T) {
+func TestPreHTTPTransientFailureWithExpiredLeaseUsesPacedRetryIntegration(t *testing.T) {
 	f := newIntegrationFixture(t)
 	store := newTestStore(t, f, nil)
 	now := time.Now()
@@ -264,29 +264,38 @@ func TestPreHTTPTransientFailureWithExpiredLeaseExpiresIntegration(t *testing.T)
 		LeaseExpiresAt: leaseExpiry,
 	}
 
+	pacing := 30 * time.Second
 	result, err := store.RecordPreHTTPFailure(context.Background(), claim, PreHTTPFailureOptions{
 		Reason: ReasonSecretUnavailable,
-		Pacing: 30 * time.Second,
+		Pacing: pacing,
 		Error:  "webhook secret provider is temporarily unavailable",
 	})
 	if err != nil {
 		t.Fatalf("RecordPreHTTPFailure() error: %v", err)
 	}
-	if !result.Applied || !result.Expired || result.Fenced || !result.AckEligible {
+	if !result.Applied || result.Expired || result.Fenced || !result.AckEligible {
 		t.Fatalf("unexpected disposition result: %+v", result)
 	}
+	if result.RetrySequence != claim.DispatchSeq+1 {
+		t.Fatalf("retry sequence = %d, want %d", result.RetrySequence, claim.DispatchSeq+1)
+	}
+	requireTimeNear(t, "late-lease paced gate", result.NextAttemptAt, time.Now().Add(pacing), 5*time.Second)
+
 	row := f.readDelivery(t, d.id)
-	if row.state != "expired" || !row.completedAt.Valid || row.nextAttemptAt.Valid {
-		t.Fatalf("expired lease did not terminalize: %+v", row)
+	if row.state != "pending" || row.completedAt.Valid || !row.nextAttemptAt.Valid {
+		t.Fatalf("expired lease should schedule paced retry on live event: %+v", row)
 	}
-	if row.dispatchSeq != 1 || row.attemptCount != 0 {
-		t.Fatalf("expired lease changed accounting: %+v", row)
+	if row.leaseToken != "" || row.leaseExpiresAt.Valid {
+		t.Fatalf("expired lease did not clear lease columns: %+v", row)
 	}
-	if rows := f.outboxRows(t, d.id); len(rows) != 0 {
-		t.Fatalf("expired lease wrote %d outbox rows", len(rows))
+	if row.dispatchSeq != 2 || row.attemptCount != 0 {
+		t.Fatalf("expired lease changed accounting unexpectedly: %+v", row)
+	}
+	if rows := f.outboxRows(t, d.id); len(rows) != 1 || rows[0].sequence != 2 || rows[0].kind != "delivery.retry" {
+		t.Fatalf("expired lease outbox rows = %+v, want 1 retry row at seq 2", rows)
 	}
 	if n := f.attemptCount(t, d.id); n != 0 {
-		t.Fatalf("expired lease wrote %d attempt rows", n)
+		t.Fatalf("expired lease wrote %d attempt rows, want 0", n)
 	}
 }
 

@@ -1,0 +1,115 @@
+# HookFlow Portable Prometheus Alert Rules (Phase 14 — Batch 5)
+# Uses low-cardinality runtime metrics emitted by cmd/api, cmd/worker, and cmd/outbox-publisher.
+# No tenant/organization/endpoint/delivery IDs appear in alert labels.
+groups:
+  - name: hookflow.availability
+    interval: 30s
+    rules:
+      - alert: HookFlowPublisherNotReady
+        expr: max by (job, instance) (hookflow_publisher_ready) < 1
+        for: 2m
+        labels:
+          severity: critical
+          component: outbox-publisher
+        annotations:
+          summary: "HookFlow outbox publisher is not ready"
+          description: "Publisher instance {{ $labels.instance }} reports hookflow_publisher_ready=0 for over 2 minutes. Check RabbitMQ connectivity, topology verification, and PostgreSQL access."
+
+      - alert: HookFlowWorkerNotReady
+        expr: max by (job, instance) (hookflow_worker_ready) < 1
+        for: 2m
+        labels:
+          severity: critical
+          component: worker
+        annotations:
+          summary: "HookFlow delivery worker is not ready"
+          description: "Worker instance {{ $labels.instance }} reports hookflow_worker_ready=0 for over 2 minutes. Check RabbitMQ consumer session and PostgreSQL connectivity."
+
+  - name: hookflow.broker_and_dispatch
+    interval: 30s
+    rules:
+      - alert: HookFlowPublisherReconnectChurn
+        expr: increase(hookflow_publisher_reconnect_total[15m]) > 5
+        for: 5m
+        labels:
+          severity: warning
+          component: outbox-publisher
+        annotations:
+          summary: "Elevated HookFlow publisher broker reconnect rate"
+          description: "Publisher {{ $labels.instance }} reconnected more than 5 times in 15 minutes."
+
+      - alert: HookFlowWorkerReconnectChurn
+        expr: increase(hookflow_worker_reconnect_total[15m]) > 5
+        for: 5m
+        labels:
+          severity: warning
+          component: worker
+        annotations:
+          summary: "Elevated HookFlow worker broker reconnect rate"
+          description: "Worker {{ $labels.instance }} reconnected more than 5 times in 15 minutes."
+
+      - alert: HookFlowPublisherAmbiguousConfirms
+        expr: increase(hookflow_publisher_unknown_total[10m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+          component: outbox-publisher
+        annotations:
+          summary: "Publisher experienced ambiguous broker confirmations"
+          description: "Publisher {{ $labels.instance }} recorded ambiguous publish outcomes (hookflow_publisher_unknown_total). Recovery and lease reaping will reconcile state; inspect broker stability."
+
+      - alert: HookFlowPublisherUnroutableReturns
+        expr: increase(hookflow_publisher_returned_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+          component: outbox-publisher
+        annotations:
+          summary: "Publisher detected unroutable AMQP returns"
+          description: "Messages published to hookflow.dispatch were returned unroutable. Verify exchange/queue bindings via cmd/broker-bootstrap verify."
+
+      - alert: HookFlowWorkerRejectionsElevated
+        expr: rate(hookflow_worker_rejected_total[5m]) > 1
+        for: 5m
+        labels:
+          severity: warning
+          component: worker
+        annotations:
+          summary: "Elevated worker message reject/requeue rate"
+          description: "Worker {{ $labels.instance }} is rejecting/requeueing deliveries above 1/sec. Repeated rejects can dead-letter pointers after delivery-limit=20."
+
+  - name: hookflow.security_and_secrets
+    interval: 30s
+    rules:
+      - alert: HookFlowKEKUnwrapErrors
+        expr: increase(hookflow_kek_unwrap_errors_total[5m]) > 0
+        for: 2m
+        labels:
+          severity: critical
+          component: worker
+        annotations:
+          summary: "HookFlow KEK unwrap errors detected"
+          description: "Worker {{ $labels.instance }} failed to unwrap webhook signing secrets (hookflow_kek_unwrap_errors_total). Check KMS/KEK provider availability and allowed KIDs."
+
+      - alert: HookFlowDestinationDisallowedSpike
+        expr: increase(hookflow_worker_destination_disallowed_total[15m]) > 20
+        for: 5m
+        labels:
+          severity: warning
+          component: worker
+        annotations:
+          summary: "Spike in worker destination policy rejections"
+          description: "Worker {{ $labels.instance }} rejected more than 20 deliveries under the SSRF destination policy in 15 minutes."
+
+  - name: hookflow.retention
+    interval: 1m
+    rules:
+      - alert: HookFlowRetentionBatchErrors
+        expr: increase(hookflow_retention_errors_total[1h]) > 0
+        for: 5m
+        labels:
+          severity: warning
+          component: retention-purge
+        annotations:
+          summary: "HookFlow retention purge errors detected"
+          description: "Retention purge recorded database batch failures (hookflow_retention_errors_total). Check CronJob logs, PostgreSQL lock contention, and retention backlog."

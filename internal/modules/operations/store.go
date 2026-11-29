@@ -61,8 +61,10 @@ SELECT count(*),
 const endpointHealthSQL = `
 SELECT e.id::text, e.name, e.status,
        a.total, a.succeeded, a.failed, a.expired, a.in_progress,
-       a.last_succeeded_at, a.last_failed_at,
-       a.last_succeeded_delivery_id, a.last_failed_delivery_id,
+       ls.completed_at AS last_succeeded_at,
+       lf.completed_at AS last_failed_at,
+       ls.delivery_id AS last_succeeded_delivery_id,
+       lf.delivery_id AS last_failed_delivery_id,
        s.recent_count, s.first_success_rn, s.recent_failures
   FROM endpoints e
   CROSS JOIN LATERAL (
@@ -70,19 +72,39 @@ SELECT e.id::text, e.name, e.status,
 	       count(*) FILTER (WHERE d.state = 'succeeded') AS succeeded,
 	       count(*) FILTER (WHERE d.state = 'failed') AS failed,
 	       count(*) FILTER (WHERE d.state = 'expired') AS expired,
-	       count(*) FILTER (WHERE d.state IN ('pending', 'retrying')) AS in_progress,
-	       max(d.completed_at) FILTER (WHERE d.state = 'succeeded') AS last_succeeded_at,
-	       max(d.completed_at) FILTER (WHERE d.state = 'failed') AS last_failed_at,
-	       (array_agg(d.id::text ORDER BY d.completed_at DESC)
-	        FILTER (WHERE d.state = 'succeeded'))[1] AS last_succeeded_delivery_id,
-	       (array_agg(d.id::text ORDER BY d.completed_at DESC)
-	        FILTER (WHERE d.state = 'failed'))[1] AS last_failed_delivery_id
+	       count(*) FILTER (WHERE d.state IN ('pending', 'retrying')) AS in_progress
 	  FROM deliveries d
 	 WHERE d.organization_id = $1::uuid
 	   AND d.endpoint_id = e.id
 	   AND d.created_at >= $2::timestamptz
 	   AND d.created_at < $3::timestamptz
   ) a
+  LEFT JOIN LATERAL (
+	SELECT d_ok.id::text AS delivery_id,
+	       d_ok.completed_at
+	  FROM deliveries d_ok
+	 WHERE a.succeeded > 0
+	   AND d_ok.organization_id = $1::uuid
+	   AND d_ok.endpoint_id = e.id
+	   AND d_ok.state = 'succeeded'
+	   AND d_ok.created_at >= $2::timestamptz
+	   AND d_ok.created_at < $3::timestamptz
+	 ORDER BY d_ok.completed_at DESC, d_ok.id DESC
+	 LIMIT 1
+  ) ls ON true
+  LEFT JOIN LATERAL (
+	SELECT d_fail.id::text AS delivery_id,
+	       d_fail.completed_at
+	  FROM deliveries d_fail
+	 WHERE a.failed > 0
+	   AND d_fail.organization_id = $1::uuid
+	   AND d_fail.endpoint_id = e.id
+	   AND d_fail.state = 'failed'
+	   AND d_fail.created_at >= $2::timestamptz
+	   AND d_fail.created_at < $3::timestamptz
+	 ORDER BY d_fail.completed_at DESC, d_fail.id DESC
+	 LIMIT 1
+  ) lf ON true
   CROSS JOIN LATERAL (
 	WITH recent AS (
 		SELECT d2.state,

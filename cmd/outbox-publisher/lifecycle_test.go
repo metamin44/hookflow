@@ -191,3 +191,45 @@ func TestRunPoolCleanupCannotBypassShutdownDeadline(t *testing.T) {
 	close(db.release)
 	<-db.finished
 }
+
+type noopMetricsServer struct{}
+
+func (noopMetricsServer) Close(context.Context) error { return nil }
+
+func TestRunOperationalReadinessRequiresBrokerAndDatabase(t *testing.T) {
+	deps, _, _ := testDependencies(t)
+	deps.loadMetricsAddr = func() (string, error) { return "127.0.0.1:0", nil }
+	var readinessFn func(context.Context) error
+	var capturedMetrics *observability.Metrics
+	deps.startMetrics = func(_ context.Context, _ string, metrics *observability.Metrics, readiness func(context.Context) error, _ *slog.Logger) (metricsServer, error) {
+		capturedMetrics = metrics
+		readinessFn = readiness
+		return noopMetricsServer{}, nil
+	}
+	started := make(chan struct{})
+	deps.onStarted = func() { close(started) }
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- run(ctx, deps) }()
+	<-started
+
+	var testErr error
+	switch {
+	case readinessFn == nil:
+		testErr = errors.New("expected readiness callback to be passed to startMetrics")
+	case readinessFn(context.Background()) == nil:
+		testErr = errors.New("expected readiness failure when hookflow_publisher_ready != 1")
+	default:
+		capturedMetrics.Set("hookflow_publisher_ready", 1)
+		if err := readinessFn(context.Background()); err != nil {
+			testErr = err
+		}
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if testErr != nil {
+		t.Fatal(testErr)
+	}
+}

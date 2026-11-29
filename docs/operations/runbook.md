@@ -8,7 +8,7 @@ The database is authoritative. RabbitMQ carries durable, identifiers-only pointe
 
 ## 1. Topology and policy
 
-The Publisher and Worker create or verify this topology at startup and after reconnect. Declaration/policy mismatches fail closed; an existing same-name policy is never overwritten.
+`cmd/broker-bootstrap apply` creates and configures this topology and dead-letter policy using privileged broker credentials (`configure` + RabbitMQ Management API). `cmd/broker-bootstrap verify` audits topology and policy read-only without mutating broker state. The Publisher and Worker run passive-only AMQP topology verification at startup and after reconnect in both development and production; they never declare exchanges, queues, bindings, or Management policies. Declaration/policy mismatches fail closed; an existing same-name policy is never overwritten.
 
 | Object | Required declaration |
 | --- | --- |
@@ -302,11 +302,12 @@ curl -fsS http://127.0.0.1:9091/metrics
 curl -fsS http://127.0.0.1:9092/metrics
 ```
 
-- `/health/live` means the API process is serving. `/health/ready` means its PostgreSQL ping succeeded; it says nothing about RabbitMQ.
+- `/health/live` means the process operational listener is serving. On API (`:8080`), `/health/ready` verifies PostgreSQL reachability (it says nothing about RabbitMQ).
+- On Worker and Publisher operational listeners (`HOOKFLOW_METRICS_ADDR`), `/health/live` returns `200` while the process is up, and `/health/ready` returns `200` only when both PostgreSQL (`Ping`) and the broker session (`hookflow_worker_ready=1` / `hookflow_publisher_ready=1`) are ready (`503` otherwise).
 - `hookflow_publisher_ready=1` means a Publisher channel generation is established.
 - `hookflow_worker_ready=1` means a Worker channel generation/consumer path is established.
-- Publisher `hookflow_publisher_reconnect_total`, `hookflow_publisher_unknown_total`, `hookflow_publisher_returned_total` and Worker `hookflow_worker_reconnect_total`, `hookflow_worker_rejected_total`, `hookflow_worker_stale_handle_total` help identify broker churn.
-- Worker logs Recovery pass reports (`selected`, `applied`, `deferred`, `ineligible`, `oldest_candidate_age`, `duration`) and invocation summaries. There are no built-in alert routes or sweep-age alerts yet.
+- Publisher `hookflow_publisher_reconnect_total`, `hookflow_publisher_unknown_total`, `hookflow_publisher_returned_total` and Worker `hookflow_worker_reconnect_total`, `hookflow_worker_rejected_total`, `hookflow_worker_stale_handle_total`, `hookflow_kek_unwrap_total`, `hookflow_kek_unwrap_errors_total` help identify broker churn and secret-provider issues.
+- Portable Prometheus alert rules and a Grafana dashboard template live in `deployments/monitoring/prometheus-alerts.yaml` and `deployments/monitoring/grafana-dashboard.json`. Worker logs Recovery pass reports (`selected`, `applied`, `deferred`, `ineligible`, `oldest_candidate_age`, `duration`) and invocation summaries.
 
 The Publisher and Worker use application-managed reconnect; amqp091-go automatic recovery is disabled. After loss they discard the connection/channel generation, wait full-jitter exponential backoff between the configured minimum and maximum, dial again, and re-verify topology/policy. Publisher confirm/return mappings and Worker delivery handles are generation-owned and are never moved to a new channel.
 
@@ -411,15 +412,11 @@ After restart, verify migrations (`go run ./cmd/migrate version`), PostgreSQL re
 
 ## 8. Production blockers
 
-Production activation is **not approved**. Resolve and verify all of the following first:
+Production activation is **not approved**. Phase 14 Batches 1, 2, 3A, 4, 5, and 6A hardened database indexing/locking, explicit deployment modes, TLS/pool boundaries, passive broker verification, provider-neutral KEK lifecycle tooling (`cmd/kek-audit`, `cmd/kek-rewrap`), bounded retention purging, SSRF IPv4-translated IPv6 blocking + network egress templates, in-process rate limiting + opt-in auth caching, Distroless packaging, probes/monitoring/K8s manifests, and local chaos/logical backup verification. Resolve and verify all remaining production blockers before approving production activation:
 
-- **D6/U25:** the architecture (D6-A…D6-G, U25-A…U25-D) is **OWNER APPROVED** (2026-11-24) and the development runtime is **IMPLEMENTED**: `hfse1.` envelope under a local file KEK, HMAC-SHA256 Standard Webhooks v1 signing, rotation behind a provider boundary, and the unsigned-empty-secret gate. **Production custody and production readiness are NOT IMPLEMENTED / NOT READY**: there is no KMS/Vault custody or provider, no automated KEK rewrap tooling, and no signing-key rotation beyond kid allowlisting. `production` fails closed at startup because only the development file provider exists. Production activation requires separate Owner authorization and implementation of the approved production custody/rotation shape. See `docs/architecture/d6-u25-decision-proposal.md` Rev 3.
-- **KEK retirement:** operationally blocked under the Owner-approved D6-D rule; production retirement/purge tooling is not implemented. `endpoints` rows are soft-deleted by the management API and outside the retention table; their `secret_encrypted` is not purged, and no endpoint purge exists. No Events/Deliveries/Attempts purge exists either. Every retained endpoint envelope (including a soft-deleted row) and every immutable delivery snapshot counts as a KEK reference; 90/90/72 are horizons, not a key-retirement calendar. Do not destroy an old KEK version until dependent ciphertext is actually purged and a documented reference audit reports zero (see `docs/architecture/d6-u25-decision-proposal.md` §4.4).
-- **API/ingestion:** management routes, API-key authentication and `POST /v1/events` ingestion exist; organization creation and API-key HTTP management remain absent. There is no rate limiting, WAF or public-internet hardening for either API. The fixed 1 MiB body cap is not a DoS defense; enforce request limits upstream.
-- **HA:** no approved production PostgreSQL/RabbitMQ HA topology, deployment manifests, failover drill or capacity benchmark. The shared queue has no tenant sharding/fairness guarantee.
-- **SSRF/egress:** the development HTTP executor enforces the OD-4 destination policy (HTTPS/443, explicit + classified address blocking, pinned dial, connected-remote verification, TLS verification, no proxy, no redirects, per-attempt revalidation). Network-level egress control and an egress allowlist are still required defense in depth for production; DNS preflight is advisory and delivery-time resolution uses the platform resolver.
-- **Observability:** process-local optional metrics and the read-only `operations:read` overview/endpoint-health API exist, but no production scrape/alert topology, dashboard, DLQ-growth alert or Recovery sweep-age alert is implemented. Operational aggregates describe retained delivery outcomes only; they are not availability probes and are not exported as Prometheus labels. Management requests are logged without an access-audit pipeline beyond `audit_logs` writes.
-- **Verification:** local PostgreSQL 18.7 integration, both approved RabbitMQ versions, generation/tag safety, duplicate/pre-T2 pointer handling, DLQ loss -> Recovery N+1, active-work shutdown and Linux race detection passed. Phase 6 added management authentication, lifecycle, ETag, ceiling, rotation, provider-I/O lock-release and subscription concurrency integration tests. Hosted runs `45826121102` (push) and `45826131425` (pull request) passed for merged SHA `1128f1042e3d951265aa7a8479b2d42c19a7975d`. Stage 8C defines nightly reusable CI and a pinned `govulncheck` v1.10.0 scan; their first hosted execution remains pending. Production failover/capacity drills are not covered by these development tests. Advisory lint still reports findings; lint cleanliness is not claimed.
+- **Production KMS / Vault KEK custody (Batch 3B):** `kek.NewProvider` fails closed in `production` because no production KMS/Vault adapter is implemented yet; only the development `file` provider exists. Production activation requires implementing and verifying the approved KMS/Vault provider. See `docs/architecture/d6-u25-decision-proposal.md` Rev 3.
+- **Staging, HA, DR & Load Validation (Batch 6B):** Portable Distroless images, Kubernetes manifests (including daily `retention-purge` CronJob), Prometheus alert rules, Grafana dashboard, local chaos tests, and local logical `pg_dump`/`pg_restore` verification exist, but real multi-node PostgreSQL/RabbitMQ HA deployment, physical backup/WAL archiving/PITR drills, staging failover/soak tests, and production capacity benchmarks remain unexecuted.
+- **Edge/WAF & Network Egress Enforcement:** In-process per-replica rate limiting protects Argon2id auth and per-org traffic within a single replica, and `deployments/network/` provides portable Kubernetes `NetworkPolicy` and Security Group templates; upstream edge WAF/distributed rate limits and live cluster/VPC egress enforcement must still be applied in the target environment.
 
 ## 9. CI and security automation
 
@@ -512,4 +509,61 @@ Optional pre-commit guard: to scan staged diffs automatically before local commi
 - **Manual activation required on GitHub:** Install and grant the Mend Renovate GitHub App access to `metamin44/hookflow` so `renovate.json` runs automatically.
 - **SARIF / GitHub Code Scanning:** Security scanners currently publish readable CI logs and `$GITHUB_STEP_SUMMARY` reports rather than SARIF uploads, avoiding unverified `security-events: write` failures before Code Scanning is confirmed enabled in GitHub repository settings. Once Code Scanning is verified active, SARIF upload can be added per-job with job-scoped `security-events: write` guarded for non-fork events.
 - **Vulnerability disclosure:** See [SECURITY.md](../../SECURITY.md) for private reporting via GitHub Security Advisories.
-- **Production readiness distinction:** Passing these repository security gates hardens development and CI hygiene only; it does **not** clear the production blockers listed in §8 (KMS/Vault custody, KEK retirement/purge tooling, network egress allowlists, API rate limiting/WAF, HA drills).
+- **Production readiness distinction:** Passing these repository security gates hardens development and CI hygiene only; it does **not** clear the production blockers listed in §8 (Batch 3B KMS/Vault custody, Batch 6B real HA/WAL/PITR/load drills, and live edge/egress enforcement).
+
+## 10. Phase 14 operational tooling
+
+### Privileged broker bootstrap (`cmd/broker-bootstrap`)
+
+Run `broker-bootstrap apply` before starting Publisher or Worker in any fresh environment, and run `broker-bootstrap verify` as a read-only drift check:
+
+```bash
+HOOKFLOW_DEPLOYMENT_MODE=development go run ./cmd/broker-bootstrap apply
+HOOKFLOW_DEPLOYMENT_MODE=development go run ./cmd/broker-bootstrap verify
+```
+
+Runtime credentials for `cmd/outbox-publisher` and `cmd/worker` must never hold RabbitMQ `configure` or Management HTTP permissions; only `broker-bootstrap` holds privileged setup credentials.
+
+### KEK reference audit & envelope rewrap (`cmd/kek-audit`, `cmd/kek-rewrap`)
+
+1. Run `cmd/kek-audit` to inspect actual database references across `endpoints` (including soft-deleted rows) and `deliveries` (live and terminal snapshots) plus any malformed rows:
+   ```bash
+   HOOKFLOW_DEPLOYMENT_MODE=development go run ./cmd/kek-audit -check-retire-kid <old-kid>
+   ```
+   Exit code `0` means zero references and zero malformed rows (safe to retire from allowlist); exit code `1` blocks retirement.
+2. Run `cmd/kek-rewrap` to rewrap non-current `endpoints.secret_encrypted` rows onto `HOOKFLOW_KEK_CURRENT_KID` using optimistic compare-and-swap fencing (immutable `deliveries.secret_encrypted` snapshots are never rewritten; they age out under the 90-day retention horizon):
+   ```bash
+   HOOKFLOW_DEPLOYMENT_MODE=development go run ./cmd/kek-rewrap -dry-run -batch-size 200
+   HOOKFLOW_DEPLOYMENT_MODE=development go run ./cmd/kek-rewrap -batch-size 200
+   ```
+   Rewrap never holds DB locks across KEK I/O, never logs plaintext or envelopes, and never caches DEKs.
+
+### Retention purging & 30-day endpoint secret scrubbing (`cmd/retention-purge`)
+
+Bounded leaf-first batch purging (`FOR UPDATE SKIP LOCKED`, preserving `ON DELETE RESTRICT` foreign keys) enforces the owner-approved retention horizons:
+- `events`, `deliveries`, `delivery_attempts`: **90 days** (delivery secret snapshots preserved for the full 90 days)
+- `outbox_messages`: **7 days** (published rows only)
+- `delivery_retry_requests`: **72 hours**
+- `audit_logs`: **preserved** (minimum 365-day horizon; never purged by `retention-purge`)
+- Soft-deleted endpoint secret scrubbing (`endpoints.secret_encrypted = ''`): **30-day grace period** (`720h`, owner-approved), strictly requiring `deleted_at <= now - 30d` and zero live/leased deliveries or active (`pending`/`publishing`) outbox rows. Delivery secret snapshots remain untouched for their 90-day retention and continue counting in `cmd/kek-audit`.
+
+Invoke manually or via the portable daily Kubernetes CronJob (`deployments/k8s/retention-cronjob.yaml`):
+
+```bash
+HOOKFLOW_DEPLOYMENT_MODE=development go run ./cmd/retention-purge -batch-size 500 -max-batches 20 -scrub-grace 720h
+```
+
+**Failure & backlog troubleshooting:** If `cmd/retention-purge` exits non-zero or `HookFlowRetentionBatchErrors` fires, inspect the structured JSON stderr logs (`error_class=database`, table name) and PostgreSQL lock/bloat metrics. Because every batch is bounded and idempotent (`SKIP LOCKED`), re-running with a higher `-max-batches` safely drains backlog after transient database issues without long table locks.
+
+### API rate limiting & opt-in auth cache
+
+- `cmd/api` applies bounded in-process per-replica pre-auth IP/prefix throttling **before** Argon2id (`DummyVerify`) and post-auth per-org ingest/management throttling, returning RFC 9457 `429 rate_limit_exceeded` with `Retry-After`.
+- Client IP extraction trusts `RemoteAddr` only by default; `X-Forwarded-For` is parsed strictly when `RemoteAddr` matches `HOOKFLOW_TRUSTED_PROXY_CIDRS`.
+- Positive auth caching (`HOOKFLOW_API_AUTH_CACHE_TTL`) is **disabled by default (`0`)**; when opted in (`<= 30s`), keys are stored via per-process random-keyed HMAC-SHA256 digests and bounded by LRU size and token `ExpiresAt`.
+
+### Portable packaging & deployment templates
+
+- Multi-stage Distroless non-root (`65532:65532`) OCI images: `Dockerfile` targets `api`, `worker`, `outbox-publisher`, and `cli` (including `hookflow-retention-purge`).
+- Portable Kubernetes manifests: `deployments/k8s/` (`api-deployment.yaml`, `worker-deployment.yaml`, `outbox-publisher-deployment.yaml`, `bootstrap-jobs.yaml`, `retention-cronjob.yaml`, `pdb.yaml`).
+- L3/L4 egress defense-in-depth templates: `deployments/network/worker-egress-networkpolicy.yaml` and `deployments/network/egress-security-group-reference.md`.
+- Logical backup/restore verification script (development/local logical proof only — **not** physical WAL/PITR/HA): `scripts/verify-backup-restore.sh`.

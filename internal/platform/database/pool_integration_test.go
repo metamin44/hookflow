@@ -32,13 +32,14 @@ func TestPoolIntegration(t *testing.T) {
 	}
 	defer pool.Close()
 
-	var version int
+	wantVersion := latestMigrationVersion(t)
+	var version uint
 	var dirty bool
 	if err := pool.Raw().QueryRow(ctx, "SELECT version, dirty FROM schema_migrations LIMIT 1").Scan(&version, &dirty); err != nil {
 		t.Fatalf("read schema_migrations: %v", err)
 	}
-	if version != 14 || dirty {
-		t.Fatalf("migration state = (version %d, dirty %t), want (14, false)", version, dirty)
+	if version != wantVersion || dirty {
+		t.Fatalf("migration state = (version %d, dirty %t), want (%d, false)", version, dirty, wantVersion)
 	}
 
 	var tableCount int
@@ -47,5 +48,24 @@ func TestPoolIntegration(t *testing.T) {
 	}
 	if tableCount != 14 {
 		t.Fatalf("application table count = %d, want 14", tableCount)
+	}
+
+	// Verify PostgreSQL session timeouts configured via RuntimeParams are active.
+	var stmtTimeout, lockTimeout, idleTxTimeout string
+	if err := pool.Raw().QueryRow(ctx,
+		`SELECT current_setting('statement_timeout'),
+		        current_setting('lock_timeout'),
+		        current_setting('idle_in_transaction_session_timeout')`,
+	).Scan(&stmtTimeout, &lockTimeout, &idleTxTimeout); err != nil {
+		t.Fatalf("read session timeouts: %v", err)
+	}
+	if dbcfg.StatementTimeout > 0 && stmtTimeout == "0" {
+		t.Fatalf("statement_timeout = %q, want non-zero", stmtTimeout)
+	}
+	if dbcfg.LockTimeout > 0 && lockTimeout == "0" {
+		t.Fatalf("lock_timeout = %q, want non-zero", lockTimeout)
+	}
+	if dbcfg.IdleInTransactionSessionTimeout > 0 && idleTxTimeout == "0" {
+		t.Fatalf("idle_in_transaction_session_timeout = %q, want non-zero", idleTxTimeout)
 	}
 }

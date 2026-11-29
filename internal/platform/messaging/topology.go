@@ -83,6 +83,57 @@ func EnsureTopology(ctx context.Context, conn *amqp.Connection, _ config.RabbitM
 	return nil
 }
 
+// VerifyTopologyPassive checks that HookFlow's exchanges and queues already
+// exist using AMQP passive declarations only. It never declares, binds, or
+// calls the RabbitMQ Management HTTP API, allowing runtime processes to operate
+// with least-privilege broker credentials (no configure or management rights).
+func VerifyTopologyPassive(ctx context.Context, conn *amqp.Connection) (err error) {
+	if ctx == nil {
+		return errors.New("rabbitmq topology context is nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if conn == nil || conn.IsClosed() {
+		return errors.New("rabbitmq topology connection is closed")
+	}
+
+	channel, err := conn.Channel()
+	if err != nil {
+		return errors.New("rabbitmq topology channel open failed")
+	}
+	defer func() {
+		if closeErr := channel.Close(); err == nil && closeErr != nil && !errors.Is(closeErr, amqp.ErrClosed) {
+			err = errors.New("rabbitmq topology channel close failed")
+		}
+	}()
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	if err = channel.ExchangeDeclarePassive(DispatchExchange, amqp.ExchangeTopic, true, false, false, false, nil); err != nil {
+		return topologyOperationError(ctx, "dispatch exchange passive verification failed; run cmd/broker-bootstrap apply")
+	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	if err = channel.ExchangeDeclarePassive(DeadLetterExchange, amqp.ExchangeDirect, true, false, false, false, nil); err != nil {
+		return topologyOperationError(ctx, "dead-letter exchange passive verification failed; run cmd/broker-bootstrap apply")
+	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	if _, err = channel.QueueDeclarePassive(DispatchQueue, true, false, false, false, nil); err != nil {
+		return topologyOperationError(ctx, "dispatch queue passive verification failed; run cmd/broker-bootstrap apply")
+	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	if _, err = channel.QueueDeclarePassive(DeadLetterQueue, true, false, false, false, nil); err != nil {
+		return topologyOperationError(ctx, "dead-letter queue passive verification failed; run cmd/broker-bootstrap apply")
+	}
+	return nil
+}
+
 func topologyOperationError(ctx context.Context, message string) error {
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
@@ -148,28 +199,31 @@ type managementClient struct {
 	vhost     string
 }
 
-// EnsurePolicy creates the exact dead-letter policy when absent and verifies
-// that no other queue policy competes for its controlled keys. Existing
-// same-name policies are never overwritten. Queue and exchange assertions use
-// the management API because AMQP declarations cannot report every argument.
-func EnsurePolicy(ctx context.Context, cfg config.RabbitMQ) error {
-	if ctx == nil {
-		return errors.New("ensure rabbitmq policy: context is nil")
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
+func newManagementClient(cfg config.RabbitMQ) (*managementClient, error) {
 	uri, err := parseRabbitURI(cfg.URI)
 	if err != nil {
-		return errors.New("ensure rabbitmq policy: invalid AMQP URI")
+		return nil, errors.New("ensure rabbitmq policy: invalid AMQP URI")
 	}
 	baseURL, err := parseManagementURL(cfg.ManagementURL)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	if cfg.Mode == config.ModeProduction && baseURL.Scheme != "https" {
+		return nil, errors.New("ensure rabbitmq policy: production requires https management URL")
 	}
 
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	management := &managementClient{
+	// Never route management API Basic Auth credentials through HTTP(S)_PROXY.
+	transport.Proxy = nil
+	if baseURL.Scheme == "https" {
+		tlsConfig, err := buildTLSConfig(baseURL.Hostname(), cfg.CACertPath)
+		if err != nil {
+			return nil, errors.New("ensure rabbitmq policy: configure management TLS failed")
+		}
+		transport.TLSClientConfig = tlsConfig
+	}
+
+	return &managementClient{
 		http: &http.Client{
 			Timeout:   managementTimeout,
 			Transport: transport,
@@ -182,10 +236,37 @@ func EnsurePolicy(ctx context.Context, cfg config.RabbitMQ) error {
 		username:  uri.Username,
 		password:  uri.Password,
 		vhost:     uri.Vhost,
+	}, nil
+}
+
+// EnsurePolicy creates the exact dead-letter policy when absent and verifies
+// that no other queue policy competes for its controlled keys. Existing
+// same-name policies are never overwritten. Queue and exchange assertions use
+// the management API because AMQP declarations cannot report every argument.
+func EnsurePolicy(ctx context.Context, cfg config.RabbitMQ) error {
+	return syncPolicy(ctx, cfg, true)
+}
+
+// VerifyPolicy audits the dead-letter policy, queues, and exchanges via the
+// management API without mutating broker state. A missing policy fails closed.
+func VerifyPolicy(ctx context.Context, cfg config.RabbitMQ) error {
+	return syncPolicy(ctx, cfg, false)
+}
+
+func syncPolicy(ctx context.Context, cfg config.RabbitMQ, createIfMissing bool) error {
+	if ctx == nil {
+		return errors.New("ensure rabbitmq policy: context is nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	management, err := newManagementClient(cfg)
+	if err != nil {
+		return err
 	}
 	defer management.close()
 
-	policyPath := "/api/policies/" + url.PathEscape(uri.Vhost)
+	policyPath := "/api/policies/" + url.PathEscape(management.vhost)
 	var existing managementPolicy
 	status, err := management.requestJSON(ctx, http.MethodGet, policyPath+"/"+url.PathEscape(PolicyName), nil, &existing)
 	if err != nil {
@@ -229,6 +310,9 @@ func EnsurePolicy(ctx context.Context, cfg config.RabbitMQ) error {
 	if status == http.StatusNotFound {
 		if desiredListed {
 			return errors.New("ensure rabbitmq policy: policy lookup and policy list are inconsistent")
+		}
+		if !createIfMissing {
+			return errors.New("verify rabbitmq policy: required dead-letter policy is missing")
 		}
 		putStatus, err := management.requestJSON(ctx, http.MethodPut, policyPath+"/"+url.PathEscape(PolicyName), requiredDeadLetterPolicy(), nil)
 		if err != nil {

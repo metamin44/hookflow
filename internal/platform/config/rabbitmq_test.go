@@ -14,6 +14,7 @@ const (
 
 func approvedRabbitMQ() RabbitMQ {
 	return RabbitMQ{
+		Mode:                ModeDevelopment,
 		URI:                 testRabbitMQURI,
 		ManagementURL:       "http://rabbit.example.com:15672",
 		VHost:               "/",
@@ -26,13 +27,14 @@ func approvedRabbitMQ() RabbitMQ {
 
 func validRabbitMQEnv() map[string]string {
 	return map[string]string{
+		EnvDeploymentMode:        string(ModeDevelopment),
 		EnvRabbitMQURI:           testRabbitMQURI,
 		EnvRabbitMQManagementURL: "http://rabbit.example.com:15672",
 	}
 }
 
 func TestLoadRabbitMQDefaultsAndOverrides(t *testing.T) {
-	rabbitmq, err := loadRabbitMQ(lookup(validRabbitMQEnv()))
+	rabbitmq, err := loadRabbitMQ(lookup(validRabbitMQEnv()), false)
 	if err != nil {
 		t.Fatalf("loadRabbitMQ() defaults error: %v", err)
 	}
@@ -41,19 +43,23 @@ func TestLoadRabbitMQDefaultsAndOverrides(t *testing.T) {
 	}
 
 	values := validRabbitMQEnv()
+	values[EnvDeploymentMode] = string(ModeProduction)
 	values[EnvRabbitMQURI] = "amqps://" + testRabbitMQUser + ":" + testRabbitMQPassword + "@rabbit.example.com/team%2Fblue"
 	values[EnvRabbitMQManagementURL] = "https://management.example.com/api"
+	values[EnvRabbitMQCACert] = "/etc/ssl/certs/rabbitmq-ca.pem"
 	values[EnvRabbitMQHeartbeat] = "20s"
 	values[EnvRabbitMQConnectTimeout] = "8s"
 	values[EnvRabbitMQReconnectMinBackoff] = "1s"
 	values[EnvRabbitMQReconnectMaxBackoff] = "30s"
-	rabbitmq, err = loadRabbitMQ(lookup(values))
+	rabbitmq, err = loadRabbitMQ(lookup(values), true)
 	if err != nil {
 		t.Fatalf("loadRabbitMQ() overrides error: %v", err)
 	}
 	want := RabbitMQ{
+		Mode:                ModeProduction,
 		URI:                 values[EnvRabbitMQURI],
 		ManagementURL:       "https://management.example.com/api",
+		CACertPath:          "/etc/ssl/certs/rabbitmq-ca.pem",
 		VHost:               "team/blue",
 		Heartbeat:           20 * time.Second,
 		ConnectTimeout:      8 * time.Second,
@@ -65,25 +71,103 @@ func TestLoadRabbitMQDefaultsAndOverrides(t *testing.T) {
 	}
 }
 
-func TestLoadRabbitMQRequiresEndpoints(t *testing.T) {
-	for _, key := range requiredRabbitMQKeys {
+func TestLoadRabbitMQRuntimeDoesNotRequireManagementURL(t *testing.T) {
+	values := validRabbitMQEnv()
+	delete(values, EnvRabbitMQManagementURL)
+
+	rabbitmq, err := loadRabbitMQ(lookup(values), false)
+	if err != nil {
+		t.Fatalf("runtime loadRabbitMQ() without management URL error: %v", err)
+	}
+	if rabbitmq.ManagementURL != "" {
+		t.Fatalf("ManagementURL = %q, want empty", rabbitmq.ManagementURL)
+	}
+	if err := rabbitmq.Validate(); err != nil {
+		t.Fatalf("runtime Validate() without management URL error: %v", err)
+	}
+	if err := rabbitmq.ValidateBootstrap(); err == nil {
+		t.Fatal("ValidateBootstrap() accepted empty management URL")
+	}
+}
+
+func TestLoadRabbitMQRequiresEndpointsAndMode(t *testing.T) {
+	for _, value := range []string{"", "staging"} {
+		t.Run("mode_"+value, func(t *testing.T) {
+			values := validRabbitMQEnv()
+			if value == "" {
+				delete(values, EnvDeploymentMode)
+			} else {
+				values[EnvDeploymentMode] = value
+			}
+			if _, err := loadRabbitMQ(lookup(values), false); err == nil || !strings.Contains(err.Error(), EnvDeploymentMode) {
+				t.Fatalf("runtime missing/invalid mode error = %v", err)
+			}
+			if _, err := loadRabbitMQ(lookup(values), true); err == nil || !strings.Contains(err.Error(), EnvDeploymentMode) {
+				t.Fatalf("bootstrap missing/invalid mode error = %v", err)
+			}
+		})
+	}
+
+	for _, key := range requiredRabbitMQBootstrapKeys {
 		for _, value := range []string{"", " \t\n "} {
-			t.Run(key+"/"+value, func(t *testing.T) {
+			t.Run("bootstrap_"+key+"/"+value, func(t *testing.T) {
 				values := validRabbitMQEnv()
 				if value == "" {
 					delete(values, key)
 				} else {
 					values[key] = value
 				}
-				_, err := loadRabbitMQ(lookup(values))
+				_, err := loadRabbitMQ(lookup(values), true)
 				if err == nil || !strings.Contains(err.Error(), key) {
-					t.Fatalf("missing %s error = %v", key, err)
+					t.Fatalf("bootstrap missing %s error = %v", key, err)
 				}
 			})
 		}
 	}
-	if _, err := loadRabbitMQ(lookup(map[string]string{})); err == nil {
-		t.Fatal("missing RabbitMQ endpoints accepted")
+	if _, err := loadRabbitMQ(lookup(map[string]string{EnvDeploymentMode: string(ModeDevelopment)}), false); err == nil {
+		t.Fatal("missing RabbitMQ URI accepted")
+	}
+}
+
+func TestLoadRabbitMQProductionRequiresTLS(t *testing.T) {
+	// Production runtime rejects amqp://
+	values := map[string]string{
+		EnvDeploymentMode: string(ModeProduction),
+		EnvRabbitMQURI:    testRabbitMQURI,
+	}
+	err := func() error {
+		_, err := loadRabbitMQ(lookup(values), false)
+		return err
+	}()
+	assertSecretSafeError(t, err, testRabbitMQURI)
+
+	// Production runtime accepts amqps:// without management URL
+	amqpsURI := "amqps://" + testRabbitMQUser + ":" + testRabbitMQPassword + "@rabbit.example.com/"
+	values[EnvRabbitMQURI] = amqpsURI
+	if _, err := loadRabbitMQ(lookup(values), false); err != nil {
+		t.Fatalf("production runtime rejected amqps URI: %v", err)
+	}
+
+	// Production bootstrap rejects http:// management URL
+	values[EnvRabbitMQManagementURL] = "http://rabbit.example.com:15672"
+	if _, err := loadRabbitMQ(lookup(values), true); err == nil {
+		t.Fatal("production bootstrap accepted http management URL")
+	}
+
+	// Production bootstrap accepts amqps:// + https://
+	values[EnvRabbitMQManagementURL] = "https://rabbit.example.com:15671"
+	if _, err := loadRabbitMQ(lookup(values), true); err != nil {
+		t.Fatalf("production bootstrap rejected amqps + https: %v", err)
+	}
+
+	// Empty or control-char CA cert fails closed
+	values[EnvRabbitMQCACert] = "   "
+	if _, err := loadRabbitMQ(lookup(values), true); err == nil {
+		t.Fatal("accepted whitespace-only CA cert path")
+	}
+	values[EnvRabbitMQCACert] = "/tmp/ca.pem\n"
+	if _, err := loadRabbitMQ(lookup(values), true); err == nil {
+		t.Fatal("accepted CA cert path with control character")
 	}
 }
 
@@ -92,7 +176,7 @@ func TestLoadRabbitMQNormalizesSurroundingWhitespace(t *testing.T) {
 	values[EnvRabbitMQURI] = "  " + testRabbitMQURI + "  "
 	values[EnvRabbitMQManagementURL] = "  http://rabbit.example.com:15672  "
 	values[EnvRabbitMQHeartbeat] = " 15s "
-	rabbitmq, err := loadRabbitMQ(lookup(values))
+	rabbitmq, err := loadRabbitMQ(lookup(values), true)
 	if err != nil {
 		t.Fatalf("loadRabbitMQ() error: %v", err)
 	}
@@ -115,7 +199,7 @@ func TestLoadRabbitMQRejectsInvalidDurations(t *testing.T) {
 				for overrideKey, value := range overrides {
 					values[overrideKey] = value
 				}
-				_, err := loadRabbitMQ(lookup(values))
+				_, err := loadRabbitMQ(lookup(values), false)
 				return err
 			})
 		})
@@ -123,7 +207,7 @@ func TestLoadRabbitMQRejectsInvalidDurations(t *testing.T) {
 
 	values := validRabbitMQEnv()
 	values[EnvRabbitMQReconnectMinBackoff] = "11s"
-	if _, err := loadRabbitMQ(lookup(values)); err == nil {
+	if _, err := loadRabbitMQ(lookup(values), false); err == nil {
 		t.Fatal("reconnect minimum backoff above maximum accepted")
 	}
 }
@@ -149,7 +233,7 @@ func TestLoadRabbitMQDerivesVHost(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			values := validRabbitMQEnv()
 			values[EnvRabbitMQURI] = tc.uri
-			rabbitmq, err := loadRabbitMQ(lookup(values))
+			rabbitmq, err := loadRabbitMQ(lookup(values), false)
 			if err != nil {
 				t.Fatalf("loadRabbitMQ() error: %v", err)
 			}
@@ -186,7 +270,7 @@ func TestLoadRabbitMQRejectsInvalidURI(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			values := validRabbitMQEnv()
 			values[EnvRabbitMQURI] = tc.uri
-			_, err := loadRabbitMQ(lookup(values))
+			_, err := loadRabbitMQ(lookup(values), false)
 			if err == nil {
 				t.Fatalf("invalid URI accepted: %s", tc.uri)
 			}
@@ -229,7 +313,7 @@ func TestRabbitMQValidateManagementURL(t *testing.T) {
 		t.Run("valid "+managementURL, func(t *testing.T) {
 			rabbitmq := approvedRabbitMQ()
 			rabbitmq.ManagementURL = managementURL
-			if err := rabbitmq.Validate(); err != nil {
+			if err := rabbitmq.ValidateBootstrap(); err != nil {
 				t.Fatalf("valid management URL rejected: %v", err)
 			}
 		})
@@ -255,7 +339,7 @@ func TestRabbitMQValidateManagementURL(t *testing.T) {
 		t.Run("invalid "+tc.name, func(t *testing.T) {
 			rabbitmq := approvedRabbitMQ()
 			rabbitmq.ManagementURL = tc.url
-			if err := rabbitmq.Validate(); err == nil {
+			if err := rabbitmq.ValidateBootstrap(); err == nil {
 				t.Fatalf("invalid management URL accepted: %q", tc.url)
 			}
 		})

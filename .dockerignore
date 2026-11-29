@@ -1,0 +1,25 @@
+# Never copy local secrets, VCS history, or non-build artifacts into OCI images.
+.git
+.gitignore
+.gitattributes
+.github
+.env
+.env.*
+*.env
+*.pem
+*.key
+*.crt
+*keyring*.json
+docs/
+deployments/
+examples/
+scripts/
+test/
+*.md
+*.log
+*.tmp
+bin/
+dist/
+coverage*
+.vscode/
+.idea/

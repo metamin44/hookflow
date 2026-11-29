@@ -1,0 +1,33 @@
+# HookFlow PodDisruptionBudgets (Portable, Cloud-Agnostic)
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: hookflow-api-pdb
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: hookflow
+      app.kubernetes.io/component: api
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: hookflow-worker-pdb
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: hookflow
+      app.kubernetes.io/component: worker
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: hookflow-outbox-publisher-pdb
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: hookflow
+      app.kubernetes.io/component: outbox-publisher

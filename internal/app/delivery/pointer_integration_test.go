@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -638,4 +639,142 @@ func TestAttemptRequestHeadersSanitizationIntegration(t *testing.T) {
 		}
 		requirePointerUnchanged(t, f, d, before, beforeOutbox)
 	})
+}
+
+func TestPrepareHTTPParallelFanOutDoesNotLockEventIntegration(t *testing.T) {
+	f := newIntegrationFixture(t)
+	store := newTestStore(t, f, nil)
+	ctx := context.Background()
+	now := time.Now()
+
+	// Seed a second endpoint and two deliveries sharing the exact same event_id.
+	endpoint2 := testUUID(t)
+	if _, err := f.pool.Exec(ctx,
+		`INSERT INTO endpoints (id, organization_id, name, url, secret_encrypted, status)
+		 VALUES ($1::uuid, $2::uuid, $3, 'https://example.test/hook-2', 'test-ciphertext-2', 'active')`,
+		endpoint2, f.orgID, "endpoint-"+endpoint2,
+	); err != nil {
+		t.Fatalf("seed second endpoint: %v", err)
+	}
+
+	eventID := testUUID(t)
+	if _, err := f.pool.Exec(ctx,
+		`INSERT INTO events (id, organization_id, type, payload, destination_count, received_at, expires_at)
+		 VALUES ($1::uuid, $2::uuid, 'order.created', '{"fanout":true}'::jsonb, 2, $3::timestamptz, $4::timestamptz)`,
+		eventID, f.orgID, now.Add(-time.Minute), now.Add(time.Hour),
+	); err != nil {
+		t.Fatalf("seed shared event: %v", err)
+	}
+
+	d1ID, d2ID := testUUID(t), testUUID(t)
+	for _, spec := range []struct {
+		id, ep, url string
+	}{
+		{d1ID, f.endpointID, "https://example.test/hook-1"},
+		{d2ID, endpoint2, "https://example.test/hook-2"},
+	} {
+		if _, err := f.pool.Exec(ctx,
+			`INSERT INTO deliveries
+			     (id, organization_id, event_id, endpoint_id, url, http_headers, secret_encrypted,
+			      state, dispatch_seq, attempt_count, next_attempt_at, created_at, updated_at)
+			 VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $5, '{}'::jsonb, 'test-ciphertext',
+			         'pending', 1, 0, $6::timestamptz, $7::timestamptz, $7::timestamptz)`,
+			spec.id, f.orgID, eventID, spec.ep, spec.url, now.Add(-time.Minute), now,
+		); err != nil {
+			t.Fatalf("seed delivery %s: %v", spec.id, err)
+		}
+	}
+
+	ob1 := f.insertOutbox(t, d1ID, 1, "delivery.dispatch", now.Add(-time.Minute))
+	ob2 := f.insertOutbox(t, d2ID, 1, "delivery.dispatch", now.Add(-time.Minute))
+	f.markOutboxPublished(t, ob1)
+	f.markOutboxPublished(t, ob2)
+
+	claim1 := acquireExactPointer(t, store, Pointer{OrganizationID: f.orgID, DeliveryID: d1ID, OutboxID: ob1, DispatchSeq: 1}, time.Minute)
+	claim2 := acquireExactPointer(t, store, Pointer{OrganizationID: f.orgID, DeliveryID: d2ID, OutboxID: ob2, DispatchSeq: 1}, time.Minute)
+
+	// 1. Holding FOR UPDATE on the shared events row must NOT block PrepareHTTP (FOR UPDATE OF d only).
+	eventLockTx, err := f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin event lock tx: %v", err)
+	}
+	defer func() { _ = eventLockTx.Rollback(ctx) }()
+	var lockedEvent string
+	if err := eventLockTx.QueryRow(ctx, `SELECT id::text FROM events WHERE id = $1::uuid FOR UPDATE`, eventID).Scan(&lockedEvent); err != nil {
+		t.Fatalf("lock shared event row: %v", err)
+	}
+
+	prepCtx, prepCancel := context.WithTimeout(ctx, 3*time.Second)
+	defer prepCancel()
+	prep1, err := store.PrepareHTTP(prepCtx, *claim1, time.Second)
+	if err != nil {
+		t.Fatalf("PrepareHTTP blocked or failed while events row locked FOR UPDATE: %v", err)
+	}
+	if prep1.DeliveryID != d1ID || prep1.EventID != eventID || prep1.EndpointID != f.endpointID {
+		t.Fatalf("unexpected prep1: %+v", prep1)
+	}
+	if err := eventLockTx.Rollback(ctx); err != nil {
+		t.Fatalf("rollback event lock tx: %v", err)
+	}
+
+	// 2. Holding FOR UPDATE on delivery d1 MUST still block PrepareHTTP(d1), while sibling d2 proceeds immediately.
+	d1LockTx, err := f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin d1 lock tx: %v", err)
+	}
+	defer func() { _ = d1LockTx.Rollback(ctx) }()
+	var lockedDelivery string
+	if err := d1LockTx.QueryRow(ctx, `SELECT id::text FROM deliveries WHERE id = $1::uuid FOR UPDATE`, d1ID).Scan(&lockedDelivery); err != nil {
+		t.Fatalf("lock d1 row: %v", err)
+	}
+
+	shortCtx, shortCancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer shortCancel()
+	if _, err := store.PrepareHTTP(shortCtx, *claim1, time.Second); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("PrepareHTTP(d1) while d1 locked err = %v, want context.DeadlineExceeded", err)
+	}
+
+	sibCtx, sibCancel := context.WithTimeout(ctx, 3*time.Second)
+	defer sibCancel()
+	prep2, err := store.PrepareHTTP(sibCtx, *claim2, time.Second)
+	if err != nil {
+		t.Fatalf("PrepareHTTP(sibling d2) blocked while d1 locked: %v", err)
+	}
+	if prep2.DeliveryID != d2ID || prep2.EventID != eventID || prep2.EndpointID != endpoint2 {
+		t.Fatalf("unexpected prep2: %+v", prep2)
+	}
+	if err := d1LockTx.Rollback(ctx); err != nil {
+		t.Fatalf("rollback d1 lock tx: %v", err)
+	}
+
+	// 3. Parallel PrepareHTTP across sibling deliveries sharing event_id must succeed race-free.
+	const rounds = 6
+	var wg sync.WaitGroup
+	errs := make(chan error, rounds*2)
+	start := make(chan struct{})
+	for i := 0; i < rounds; i++ {
+		for _, c := range []Claim{*claim1, *claim2} {
+			wg.Add(1)
+			go func(claim Claim) {
+				defer wg.Done()
+				<-start
+				cCtx, cCancel := context.WithTimeout(ctx, 5*time.Second)
+				defer cCancel()
+				got, err := store.PrepareHTTP(cCtx, claim, time.Second)
+				if err != nil {
+					errs <- err
+					return
+				}
+				if got.DeliveryID != claim.DeliveryID || got.EventID != eventID {
+					errs <- errors.New("parallel PrepareHTTP returned mismatched delivery/event")
+				}
+			}(c)
+		}
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("parallel PrepareHTTP error: %v", err)
+	}
 }

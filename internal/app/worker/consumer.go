@@ -206,7 +206,7 @@ func (c *Consumer) Start(ctx context.Context) error {
 func (c *Consumer) openGeneration(ctx context.Context) (*amqp.Connection, *channelGeneration, error) {
 	setupCtx, cancel := context.WithTimeout(ctx, c.cfg.ConnectTimeout)
 	defer cancel()
-	conn, err := messaging.ConnectAndEnsure(setupCtx, c.cfg)
+	conn, err := messaging.ConnectAndVerifyPassive(setupCtx, c.cfg)
 	if err != nil {
 		return nil, nil, err
 	}

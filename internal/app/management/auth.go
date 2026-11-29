@@ -12,13 +12,16 @@ import (
 // Authenticator resolves a Bearer API key to a verified tenant identity.
 // It deliberately performs one Argon2id derivation for unknown prefixes and
 // for rejected keys so response timing does not reveal key existence.
+// Positive caching is disabled by default (zero cache) and must be explicitly
+// opted into via EnablePositiveCache with a TTL <= 30s.
 type Authenticator struct {
 	keys     apikey.Querier
 	verifier *apikey.Verifier
+	cache    *positiveAuthCache
 	now      func() time.Time
 }
 
-// NewAuthenticator builds the authentication boundary.
+// NewAuthenticator builds the authentication boundary with zero caching by default.
 func NewAuthenticator(keys apikey.Querier, verifier *apikey.Verifier) (*Authenticator, error) {
 	if keys == nil {
 		return nil, errors.New("management: api key store is required")
@@ -29,6 +32,21 @@ func NewAuthenticator(keys apikey.Querier, verifier *apikey.Verifier) (*Authenti
 	return &Authenticator{keys: keys, verifier: verifier, now: time.Now}, nil
 }
 
+// EnablePositiveCache enables the explicitly opt-in, bounded, HMAC-keyed
+// positive auth cache for ttl (0 disables; > 30s is rejected fail-closed).
+func (a *Authenticator) EnablePositiveCache(ttl time.Duration) error {
+	if ttl <= 0 {
+		a.cache = nil
+		return nil
+	}
+	cache, err := newPositiveAuthCache(ttl, defaultAuthCacheMaxEntries, nil)
+	if err != nil {
+		return err
+	}
+	a.cache = cache
+	return nil
+}
+
 // Authenticate verifies the Authorization header and returns the tenant
 // identity plus its effective scopes. Organization state is reported to the
 // caller; suspended and archived organizations authenticate so that their
@@ -37,6 +55,10 @@ func (a *Authenticator) Authenticate(ctx context.Context, authorization string) 
 	token, ok := bearerToken(authorization)
 	if !ok {
 		return Identity{}, apikey.Set{}, unauthorized("invalid_api_key", "a valid Bearer API key is required")
+	}
+	now := a.now()
+	if identity, scopes, hit := a.cache.get(token, now); hit {
+		return identity, scopes, nil
 	}
 	prefix, err := apikey.ParseToken(token)
 	if err != nil {
@@ -61,7 +83,7 @@ func (a *Authenticator) Authenticate(ctx context.Context, authorization string) 
 	if record.RevokedAt != nil {
 		return Identity{}, apikey.Set{}, unauthorized("invalid_api_key", "a valid Bearer API key is required")
 	}
-	if record.ExpiresAt != nil && !record.ExpiresAt.After(a.now()) {
+	if record.ExpiresAt != nil && !record.ExpiresAt.After(now) {
 		return Identity{}, apikey.Set{}, unauthorized("invalid_api_key", "a valid Bearer API key is required")
 	}
 	identity := Identity{
@@ -71,7 +93,9 @@ func (a *Authenticator) Authenticate(ctx context.Context, authorization string) 
 	}
 	// Parse persisted scopes fail-closed: unknown-only persisted rows never
 	// escalate to events:write and resolve to zero privileges.
-	return identity, apikey.Parse(record.Scopes), nil
+	scopes := apikey.Parse(record.Scopes)
+	a.cache.set(token, identity, scopes, now, record.ExpiresAt)
+	return identity, scopes, nil
 }
 
 func bearerToken(authorization string) (string, bool) {

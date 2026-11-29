@@ -2,10 +2,13 @@ package messaging
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -16,7 +19,7 @@ import (
 	"github.com/metamin44/hookflow/internal/platform/config"
 )
 
-// Dial opens an application-managed AMQP connection. Library recovery is
+// Dial opens an application-managed AMQP(S) connection. Library recovery is
 // deliberately disabled: callers own reconnect, topology re-verification, and
 // publisher channel generations.
 func Dial(ctx context.Context, cfg config.RabbitMQ) (*amqp.Connection, error) {
@@ -32,8 +35,20 @@ func Dial(ctx context.Context, cfg config.RabbitMQ) (*amqp.Connection, error) {
 	if cfg.ConnectTimeout <= 0 {
 		return nil, errors.New("dial rabbitmq: connect timeout must be positive")
 	}
-	if _, err := parseRabbitURI(cfg.URI); err != nil {
+	uri, err := parseRabbitURI(cfg.URI)
+	if err != nil {
 		return nil, err
+	}
+	if cfg.Mode == config.ModeProduction && uri.Scheme != "amqps" {
+		return nil, errors.New("dial rabbitmq: production requires amqps")
+	}
+
+	var tlsConfig *tls.Config
+	if uri.Scheme == "amqps" {
+		tlsConfig, err = buildTLSConfig(uri.Host, cfg.CACertPath)
+		if err != nil {
+			return nil, fmt.Errorf("dial rabbitmq: %w", err)
+		}
 	}
 
 	dialer := &net.Dialer{Timeout: cfg.ConnectTimeout}
@@ -69,10 +84,11 @@ func Dial(ctx context.Context, cfg config.RabbitMQ) (*amqp.Connection, error) {
 		properties["connection_name"] = cfg.ConnectionName
 	}
 	conn, err := amqp.DialConfig(cfg.URI, amqp.Config{
-		Heartbeat:  cfg.Heartbeat,
-		Dial:       dial,
-		Recovery:   nil,
-		Properties: properties,
+		Heartbeat:       cfg.Heartbeat,
+		TLSClientConfig: tlsConfig,
+		Dial:            dial,
+		Recovery:        nil,
+		Properties:      properties,
 	})
 	if handshakeDone != nil {
 		close(handshakeDone)
@@ -90,6 +106,33 @@ func Dial(ctx context.Context, cfg config.RabbitMQ) (*amqp.Connection, error) {
 	return conn, nil
 }
 
+// buildTLSConfig returns a TLS >= 1.2 client config with certificate
+// verification enabled (never InsecureSkipVerify) and an optional custom PEM CA
+// bundle.
+func buildTLSConfig(serverName, caCertPath string) (*tls.Config, error) {
+	tlsConfig := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		ServerName: serverName,
+	}
+	if strings.TrimSpace(caCertPath) == "" {
+		return tlsConfig, nil
+	}
+	if strings.ContainsAny(caCertPath, "\x00\r\n") {
+		return nil, errors.New("invalid CA certificate path")
+	}
+	// #nosec G304 -- operator-configured CA certificate path from HOOKFLOW_RABBITMQ_CA_CERT.
+	pemBytes, err := os.ReadFile(caCertPath)
+	if err != nil {
+		return nil, errors.New("read CA certificate file failed")
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pemBytes) {
+		return nil, errors.New("parse CA certificate PEM failed")
+	}
+	tlsConfig.RootCAs = pool
+	return tlsConfig, nil
+}
+
 // dialContextError reports the context error that ended a dial attempt. The
 // socket deadline may equal the context deadline, so a reached deadline is
 // authoritative even when the context timer has not yet published Err.
@@ -103,8 +146,10 @@ func dialContextError(ctx context.Context) error {
 	return nil
 }
 
-// ConnectAndEnsure dials, declares and verifies the topology, and verifies the
-// management-visible dead-letter policy. Any failure closes the connection.
+// ConnectAndEnsure dials, actively declares and verifies the topology, and
+// ensures/verifies the management-visible dead-letter policy. Intended for
+// privileged broker bootstrap (cmd/broker-bootstrap apply) and test harnesses;
+// runtime processes must use ConnectAndVerifyPassive.
 func ConnectAndEnsure(ctx context.Context, cfg config.RabbitMQ) (*amqp.Connection, error) {
 	setupCtx, cancel := context.WithTimeout(ctx, cfg.ConnectTimeout)
 	defer cancel()
@@ -127,6 +172,57 @@ func ConnectAndEnsure(ctx context.Context, cfg config.RabbitMQ) (*amqp.Connectio
 		return nil, fmt.Errorf("ensure rabbitmq setup: %w", err)
 	}
 	return conn, nil
+}
+
+// ConnectAndVerifyPassive dials and performs AMQP-only passive existence checks
+// for HookFlow's exchanges and queues without requiring configure permission or
+// Management HTTP API access. Any failure closes the connection.
+func ConnectAndVerifyPassive(ctx context.Context, cfg config.RabbitMQ) (*amqp.Connection, error) {
+	setupCtx, cancel := context.WithTimeout(ctx, cfg.ConnectTimeout)
+	defer cancel()
+	conn, err := Dial(setupCtx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	stopWatch := WatchConnectionContext(setupCtx, conn)
+	defer stopWatch()
+	if err := VerifyTopologyPassive(setupCtx, conn); err != nil {
+		_ = CloseChannelAndConnection(conn, nil, cfg.ConnectTimeout)
+		return nil, fmt.Errorf("verify rabbitmq topology: %w", err)
+	}
+	if err := setupCtx.Err(); err != nil {
+		_ = CloseChannelAndConnection(conn, nil, cfg.ConnectTimeout)
+		return nil, fmt.Errorf("verify rabbitmq setup: %w", err)
+	}
+	return conn, nil
+}
+
+// ConnectAndVerifyBootstrap dials, performs passive AMQP topology checks, and
+// runs a read-only management API audit of the policy, queues, and exchanges
+// without mutating broker state.
+func ConnectAndVerifyBootstrap(ctx context.Context, cfg config.RabbitMQ) error {
+	setupCtx, cancel := context.WithTimeout(ctx, cfg.ConnectTimeout)
+	defer cancel()
+	conn, err := Dial(setupCtx, cfg)
+	if err != nil {
+		return err
+	}
+	stopWatch := WatchConnectionContext(setupCtx, conn)
+	defer stopWatch()
+	if err := VerifyTopologyPassive(setupCtx, conn); err != nil {
+		_ = CloseChannelAndConnection(conn, nil, cfg.ConnectTimeout)
+		return fmt.Errorf("verify rabbitmq topology: %w", err)
+	}
+	if err := CloseChannelAndConnection(conn, nil, cfg.ConnectTimeout); err != nil {
+		return fmt.Errorf("close rabbitmq connection: %w", err)
+	}
+	if err := VerifyPolicy(setupCtx, cfg); err != nil {
+		return fmt.Errorf("verify rabbitmq policy: %w", err)
+	}
+	if err := setupCtx.Err(); err != nil {
+		return fmt.Errorf("verify rabbitmq bootstrap: %w", err)
+	}
+	return nil
 }
 
 // WatchConnectionContext interrupts AMQP I/O on cancellation independently of

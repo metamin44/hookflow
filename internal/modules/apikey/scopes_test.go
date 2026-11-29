@@ -1,6 +1,7 @@
 package apikey
 
 import (
+	"errors"
 	"reflect"
 	"testing"
 )
@@ -21,16 +22,21 @@ func TestParseScopes(t *testing.T) {
 		canon        []string
 	}{
 		{
-			name:   "empty means events write only",
+			name:   "empty persisted slice means events write only",
 			input:  nil,
 			events: true,
 			canon:  []string{ScopeEventsWrite},
 		},
 		{
-			name:   "blank entries mean events write only",
-			input:  []string{" ", ""},
+			name:   "empty non-nil persisted slice means events write only",
+			input:  []string{},
 			events: true,
 			canon:  []string{ScopeEventsWrite},
+		},
+		{
+			name:  "blank persisted entries grant zero privileges",
+			input: []string{" ", ""},
+			canon: []string{},
 		},
 		{
 			name:  "read only",
@@ -59,10 +65,15 @@ func TestParseScopes(t *testing.T) {
 			canon:  []string{ScopeEndpointsRead, ScopeSecretsRotate},
 		},
 		{
-			name:  "unknown scopes are ignored",
+			name:  "mixed known and unknown persisted scopes keep only known",
 			input: []string{"admin", "endpoints:*", ScopeEndpointsRead},
 			read:  true,
 			canon: []string{ScopeEndpointsRead},
+		},
+		{
+			name:  "unknown only persisted scope grants zero privileges",
+			input: []string{"unknown"},
+			canon: []string{},
 		},
 		{
 			name:   "comma separated values",
@@ -72,10 +83,9 @@ func TestParseScopes(t *testing.T) {
 			canon:  []string{ScopeEndpointsRead, ScopeEventsWrite},
 		},
 		{
-			name:   "wildcard is not a scope",
-			input:  []string{"*"},
-			events: true,
-			canon:  []string{ScopeEventsWrite},
+			name:  "wildcard persisted scope grants zero privileges",
+			input: []string{"*"},
+			canon: []string{},
 		},
 		{
 			name:         "billing write implies billing read",
@@ -105,10 +115,9 @@ func TestParseScopes(t *testing.T) {
 			canon:        []string{ScopeBillingRead, ScopeBillingWrite, ScopeDeliveriesRead},
 		},
 		{
-			name:   "delivery wildcard is not a scope",
-			input:  []string{"deliveries:*"},
-			events: true,
-			canon:  []string{ScopeEventsWrite},
+			name:  "delivery wildcard persisted scope grants zero privileges",
+			input: []string{"deliveries:*"},
+			canon: []string{},
 		},
 		{
 			name:  "deliveries retry is independent",
@@ -137,10 +146,9 @@ func TestParseScopes(t *testing.T) {
 			canon:      []string{ScopeDeliveriesRead, ScopeOperationsRead},
 		},
 		{
-			name:   "operations wildcard is not a scope",
-			input:  []string{"operations:*"},
-			events: true,
-			canon:  []string{ScopeEventsWrite},
+			name:  "operations wildcard persisted scope grants zero privileges",
+			input: []string{"operations:*"},
+			canon: []string{},
 		},
 	}
 	for _, testCase := range cases {
@@ -175,6 +183,66 @@ func TestParseScopes(t *testing.T) {
 			}
 			if got := set.CanonicalStrings(); !reflect.DeepEqual(got, testCase.canon) {
 				t.Fatalf("CanonicalStrings() = %v, want %v", got, testCase.canon)
+			}
+		})
+	}
+}
+
+func TestParseStrictScopes(t *testing.T) {
+	valid := []struct {
+		name  string
+		input []string
+		want  []string
+	}{
+		{"nil defaults to events:write", nil, []string{ScopeEventsWrite}},
+		{"empty slice defaults to events:write", []string{}, []string{ScopeEventsWrite}},
+		{"single scope", []string{ScopeEndpointsRead}, []string{ScopeEndpointsRead}},
+		{"write implies read", []string{ScopeEndpointsWrite}, []string{ScopeEndpointsRead, ScopeEndpointsWrite}},
+		{"csv with duplicates", []string{" events:write , deliveries:read , events:write "}, []string{ScopeDeliveriesRead, ScopeEventsWrite}},
+		{"all nine scopes", []string{
+			ScopeEventsWrite, ScopeEndpointsRead, ScopeEndpointsWrite, ScopeSecretsRotate,
+			ScopeBillingRead, ScopeBillingWrite, ScopeDeliveriesRead, ScopeDeliveriesRetry, ScopeOperationsRead,
+		}, []string{
+			ScopeBillingRead, ScopeBillingWrite, ScopeDeliveriesRead, ScopeDeliveriesRetry,
+			ScopeEndpointsRead, ScopeSecretsRotate, ScopeEndpointsWrite, ScopeEventsWrite, ScopeOperationsRead,
+		}},
+	}
+	for _, tc := range valid {
+		t.Run(tc.name, func(t *testing.T) {
+			set, err := ParseStrict(tc.input)
+			if err != nil {
+				t.Fatalf("ParseStrict(%v) unexpected error: %v", tc.input, err)
+			}
+			if got := set.CanonicalStrings(); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("CanonicalStrings() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	invalid := []struct {
+		name  string
+		input []string
+	}{
+		{"explicit empty string", []string{""}},
+		{"spaces only", []string{"   "}},
+		{"comma only", []string{","}},
+		{"trailing comma", []string{"events:write,"}},
+		{"leading comma", []string{",events:write"}},
+		{"consecutive commas", []string{"events:write,,endpoints:read"}},
+		{"typo scope", []string{"endpoint:read"}},
+		{"mixed valid and typo", []string{"events:write,endpoint:read"}},
+		{"wildcard", []string{"*"}},
+		{"resource wildcard", []string{"endpoints:*"}},
+		{"unknown admin scope", []string{"admin"}},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			set, err := ParseStrict(tc.input)
+			if !errors.Is(err, ErrInvalidScope) {
+				t.Fatalf("ParseStrict(%v) err = %v, want ErrInvalidScope", tc.input, err)
+			}
+			if got := set.CanonicalStrings(); len(got) != 0 {
+				t.Fatalf("ParseStrict(%v) returned scopes %v on error", tc.input, got)
 			}
 		})
 	}

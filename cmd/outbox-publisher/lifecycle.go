@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -84,7 +85,48 @@ func defaultDependencies() dependencies {
 	}
 }
 
-func run(ctx context.Context, deps dependencies) error {
+// newShutdownContext transfers cancellation ownership to run's deferred
+// resource cleanup so it stays live across relay drain and pool close.
+func newShutdownContext(timeout time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), timeout)
+}
+
+func isClosed(done <-chan struct{}) bool {
+	select {
+	case <-done:
+		return true
+	default:
+		return false
+	}
+}
+
+func closePublisherResources(ctx context.Context, db pool, relay relayRuntime, metrics metricsServer, relayDone <-chan struct{}) error {
+	var closeErr error
+	if metrics != nil {
+		metricsCtx, cancelMetrics := context.WithTimeout(context.Background(), 5*time.Second)
+		closeErr = errors.Join(closeErr, metrics.Close(metricsCtx))
+		cancelMetrics()
+	}
+	if relayDone != nil && !isClosed(relayDone) {
+		return errors.Join(closeErr, errors.New("shutdown publisher: PostgreSQL pool left open because relay has not returned"))
+	}
+	if relay != nil {
+		relay.Close()
+	}
+	closed := make(chan struct{})
+	go func() {
+		db.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-ctx.Done():
+		closeErr = errors.Join(closeErr, errors.New("shutdown publisher: PostgreSQL pool cleanup exceeded the overall deadline"))
+	}
+	return closeErr
+}
+
+func run(ctx context.Context, deps dependencies) (runErr error) {
 	cfg, err := deps.loadConfig()
 	if err != nil {
 		return fmt.Errorf("load database configuration: %w", err)
@@ -114,30 +156,44 @@ func run(ctx context.Context, deps dependencies) error {
 	if err != nil {
 		return fmt.Errorf("initialize PostgreSQL: %w", err)
 	}
-	defer db.Close()
+	timeout := deps.shutdownTimeout
+	if timeout <= 0 {
+		timeout = defaultShutdownTimeout
+	}
+	var shutdownCtx context.Context
+	var cancelShutdown context.CancelFunc
+	var relay relayRuntime
+	var metricsHandle metricsServer
+	var relayDone chan struct{}
+	defer func() {
+		if shutdownCtx == nil {
+			shutdownCtx, cancelShutdown = newShutdownContext(timeout)
+		}
+		defer cancelShutdown()
+		runErr = errors.Join(runErr, closePublisherResources(shutdownCtx, db, relay, metricsHandle, relayDone))
+	}()
 
-	relay, err := deps.newRelay(startupCtx, db, publisherCfg, rabbitCfg, processID, logger, metrics)
+	relay, err = deps.newRelay(startupCtx, db, publisherCfg, rabbitCfg, processID, logger, metrics)
 	cancelStartup()
 	if err != nil {
 		return fmt.Errorf("initialize publisher runtime: %w", err)
 	}
-	defer relay.Close()
 	if metricsAddr != "" {
-		server, err := deps.startMetrics(ctx, metricsAddr, metrics, logger)
+		metricsHandle, err = deps.startMetrics(ctx, metricsAddr, metrics, logger)
 		if err != nil {
 			return err
 		}
-		defer func() {
-			closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			_ = server.Close(closeCtx)
-		}()
 	}
 
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
 	done := make(chan error, 1)
-	go func() { done <- relay.Run(runCtx) }()
+	relayDone = make(chan struct{})
+	go func() {
+		err := relay.Run(runCtx)
+		close(relayDone)
+		done <- err
+	}()
 	if deps.onStarted != nil {
 		deps.onStarted()
 	}
@@ -145,25 +201,26 @@ func run(ctx context.Context, deps dependencies) error {
 
 	select {
 	case <-ctx.Done():
-		cancelRun()
+		logger.Info("publisher shutdown requested")
 	case err := <-done:
 		cancelRun()
 		if err != nil {
 			return fmt.Errorf("run publisher: %w", err)
 		}
+		if ctx.Err() == nil {
+			return errors.New("run publisher: stopped unexpectedly")
+		}
 		return nil
 	}
 
-	timeout := deps.shutdownTimeout
-	if timeout <= 0 {
-		timeout = defaultShutdownTimeout
-	}
+	shutdownCtx, cancelShutdown = newShutdownContext(timeout)
+	cancelRun()
 	select {
 	case err := <-done:
 		if err != nil {
 			return fmt.Errorf("shutdown publisher: %w", err)
 		}
-	case <-time.After(timeout):
+	case <-shutdownCtx.Done():
 		return fmt.Errorf("shutdown publisher: timed out after %s", timeout)
 	}
 	logger.Info("publisher shutdown completed")

@@ -1,5 +1,5 @@
 // Command dev-keyring provisions and validates the development-only File KEK
-// keyring used by cmd/worker in development.
+// keyring used by cmd/api and cmd/worker in development.
 //
 // It is a developer setup tool, not a runtime component:
 //   - generate only when no keyring exists (O_EXCL, never overwrite);
@@ -331,7 +331,7 @@ func writef(w io.Writer, format string, args ...any) {
 // validate uses the exact provider and allowlist validation the Worker performs
 // at startup, so success here means the same file will be accepted there.
 func validate(opts options) error {
-	provider, err := kek.NewFileProvider(opts.path, opts.kid, kek.FileOptions{})
+	provider, err := kek.NewFileProvider(opts.path, opts.kid, kek.FileOptions{AllowedKIDs: opts.allowedKIDs})
 	if err != nil {
 		return err
 	}

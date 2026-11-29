@@ -77,6 +77,12 @@ func TestDeliverySecurityProviderSelection(t *testing.T) {
 	if security.AllowsProvider(0x7f) {
 		t.Fatal("unknown provider tag accepted")
 	}
+	if !security.AllowsKID("dev-2026-11") || !security.AllowsKID("dev-2026-10") {
+		t.Fatal("allowlisted kid rejected")
+	}
+	if security.AllowsKID("") || security.AllowsKID("dev-2026-09") {
+		t.Fatal("disallowed or empty kid accepted")
+	}
 	security.AllowUnsignedDelivery = false
 	if security.UnsignedAllowed() {
 		t.Fatal("disabled gate reported enabled")

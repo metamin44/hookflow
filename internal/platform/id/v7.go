@@ -3,7 +3,6 @@ package id
 
 import (
 	"crypto/rand"
-	"encoding/binary"
 	"fmt"
 	"time"
 )
@@ -21,7 +20,13 @@ func NewV7() (string, error) {
 	if milliseconds < 0 {
 		milliseconds = 0
 	}
-	binary.BigEndian.PutUint64(value[:8], uint64(milliseconds)<<16)
+	ts := uint64(milliseconds)
+	value[0] = byte(ts >> 40)
+	value[1] = byte(ts >> 32)
+	value[2] = byte(ts >> 24)
+	value[3] = byte(ts >> 16)
+	value[4] = byte(ts >> 8)
+	value[5] = byte(ts)
 	value[6] = (value[6] & 0x0f) | 0x70
 	value[8] = (value[8] & 0x3f) | 0x80
 

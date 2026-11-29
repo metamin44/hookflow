@@ -105,11 +105,10 @@ func (s *Service) accept(
 	if err != nil {
 		return Result{}, fmt.Errorf("generate event id: %w", err)
 	}
-	batch, err := s.buildBatch(input.OrganizationID, eventID, document, destinations, t)
+	batch, err := s.buildBatch(input.OrganizationID, resolution.RecordID, eventID, document, destinations, t)
 	if err != nil {
 		return Result{}, err
 	}
-	idempotency.AppendLink(batch, resolution.RecordID, eventID)
 	receivedAt, err := s.executeBatch(ctx, tx, batch, len(destinations))
 	if err != nil {
 		return Result{}, err
@@ -169,10 +168,12 @@ func (s *Service) lockActiveOrganization(ctx context.Context, tx pgx.Tx, organiz
 	return nil
 }
 
-// buildBatch queues the Event insert first, then one Delivery and one Outbox
-// row per matched destination. Identifiers are application-generated UUIDv7.
+// buildBatch queues the Event insert first, the idempotency link second, then
+// one Delivery and one Outbox row per matched destination — matching executeBatch
+// consumption order 1:1. Identifiers are application-generated UUIDv7.
 func (s *Service) buildBatch(
 	organizationID string,
+	idempotencyRecordID string,
 	eventID string,
 	document event.Document,
 	destinations []event.Destination,
@@ -186,6 +187,7 @@ func (s *Service) buildBatch(
 		Payload:          document.Payload,
 		DestinationCount: len(destinations),
 	})
+	idempotency.AppendLink(batch, idempotencyRecordID, eventID)
 	for _, destination := range destinations {
 		deliveryID, err := s.options.NewID()
 		if err != nil {

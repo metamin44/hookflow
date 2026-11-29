@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -263,14 +264,10 @@ func (v *Verifier) Verify(headers http.Header, body []byte) (*Delivery, error) {
 
 	tolerance := v.effectiveTolerance()
 	now := v.effectiveClock()()
-	signedAt := time.Unix(seconds, 0).UTC()
-	delta := now.Sub(signedAt)
-	if delta < 0 {
-		delta = -delta
-	}
-	if delta > tolerance {
+	if !withinTolerance(now, seconds, tolerance) {
 		return nil, ErrTimestampOutsideTolerance
 	}
+	signedAt := time.Unix(seconds, 0).UTC()
 
 	bodyCopy := make([]byte, len(body))
 	copy(bodyCopy, body)
@@ -432,6 +429,39 @@ func parseTimestamp(value string) (int64, error) {
 		return 0, ErrInvalidTimestamp
 	}
 	return seconds, nil
+}
+
+// withinTolerance reports whether seconds (Unix UTC seconds) is within
+// symmetric tolerance of now without signed time.Duration negation overflow
+// or time.Unix internal-seconds wraparound.
+func withinTolerance(now time.Time, seconds int64, tolerance time.Duration) bool {
+	if tolerance <= 0 {
+		return false
+	}
+	nowSec := now.Unix()
+	nowNsec := int64(now.Nanosecond())
+	tolSec := int64(tolerance / time.Second)
+	tolNsec := int64(tolerance % time.Second)
+
+	if seconds <= nowSec {
+		if nowNsec > tolNsec {
+			if tolSec == 0 {
+				return false
+			}
+			tolSec--
+		}
+		if nowSec < math.MinInt64+tolSec {
+			return true
+		}
+		return seconds >= nowSec-tolSec
+	}
+	if nowNsec+tolNsec >= int64(time.Second) {
+		tolSec++
+	}
+	if nowSec > math.MaxInt64-tolSec {
+		return true
+	}
+	return seconds <= nowSec+tolSec
 }
 
 func decodeSingleSignature(header string) ([]byte, error) {

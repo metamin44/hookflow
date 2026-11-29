@@ -5,15 +5,16 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/metamin44/hookflow/internal/modules/apikey"
 	"github.com/metamin44/hookflow/internal/modules/endpoint"
 	"github.com/metamin44/hookflow/internal/modules/orgsubscription"
 	"github.com/metamin44/hookflow/internal/modules/subscription"
-	"github.com/metamin44/hookflow/internal/platform/secrets"
 )
 
 const (
@@ -431,22 +432,18 @@ func (h *Handler) authenticate(w http.ResponseWriter, r *http.Request) (Identity
 }
 
 // sameTenant rejects any path organization that is not the authenticated
-// tenant, and any syntactically invalid resource identifier, with 404. It never
-// reveals whether another organization owns the resource.
+// tenant, and any non-canonical (including uppercase) or invalid resource
+// identifier, with 404. It never reveals whether another organization owns the
+// resource.
 func (h *Handler) sameTenant(w http.ResponseWriter, r *http.Request, identity Identity) bool {
-	pathOrg, err := secrets.ParseUUID(r.PathValue("organization_id"))
-	if err != nil {
-		h.writeError(w, r, notFound())
-		return false
-	}
-	own, err := secrets.ParseUUID(identity.OrganizationID)
-	if err != nil || own != pathOrg {
+	pathOrg := r.PathValue("organization_id")
+	if !canonicalUUID(pathOrg) || !canonicalUUID(identity.OrganizationID) || pathOrg != identity.OrganizationID {
 		h.writeError(w, r, notFound())
 		return false
 	}
 	for _, name := range []string{"endpoint_id", "subscription_id"} {
 		if value := r.PathValue(name); value != "" {
-			if _, err := secrets.ParseUUID(value); err != nil {
+			if !canonicalUUID(value) {
 				h.writeError(w, r, notFound())
 				return false
 			}
@@ -576,7 +573,7 @@ func truncateUTF8(value string, limit int) string {
 }
 
 func decodeEventType(document map[string]json.RawMessage) (string, *HTTPError) {
-	for key := range document {
+	for _, key := range slices.Sorted(maps.Keys(document)) {
 		if key != "event_type" {
 			return "", unknownField(key)
 		}

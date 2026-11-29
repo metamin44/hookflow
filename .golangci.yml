@@ -35,6 +35,8 @@ linters:
       min-complexity: 6
     importas:
       alias:
+        - pkg: github.com/metamin44/hookflow/internal/app/event
+          alias: eventapp
         - pkg: github.com/metamin44/hookflow/internal/platform/http
           alias: platformhttp
   exclusions:

@@ -125,3 +125,16 @@ func TestValidUUIDRejectsMalformedValues(t *testing.T) {
 		t.Fatal("validUUID() rejected a canonical UUID")
 	}
 }
+
+func TestReleaseUnpublishedRejectsInvalidClaimBeforeDatabaseUse(t *testing.T) {
+	store := NewStore(nil, testLogger())
+	if _, err := store.ReleaseUnpublished(context.Background(), Claim{MessageID: "bad"}); err == nil {
+		t.Fatal("ReleaseUnpublished() accepted an invalid claim")
+	}
+}
+
+func TestReapUpdateSQLUsesSampledTimestampForUpdatedAt(t *testing.T) {
+	if !strings.Contains(reapUpdateSQL, "updated_at = $6::timestamptz") {
+		t.Fatalf("reapUpdateSQL must set updated_at from sampledAt ($6), got:\n%s", reapUpdateSQL)
+	}
+}

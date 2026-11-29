@@ -6,6 +6,8 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -161,6 +163,7 @@ func TestVerifyRejectsTampering(t *testing.T) {
 		{"timestamp empty", secret, testDeliveryID, "", body, headers.Signature, ErrInvalidTimestamp},
 		{"timestamp leading zero", secret, testDeliveryID, "01700000000", body, headers.Signature, ErrInvalidTimestamp},
 		{"timestamp non-digit", secret, testDeliveryID, "17e8", body, headers.Signature, ErrInvalidTimestamp},
+		{"timestamp overflows int64", secret, testDeliveryID, "9999999999999999999", body, headers.Signature, ErrInvalidTimestamp},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -190,5 +193,62 @@ func TestVerifyWithToleranceBoundaries(t *testing.T) {
 	}
 	if err := VerifyWithTolerance(secret, testDeliveryID, headers.Timestamp, body, headers.Signature, now.Add(-5*time.Minute-time.Second), 5*time.Minute); !errors.Is(err, ErrInvalidTimestamp) {
 		t.Fatalf("past skew error = %v", err)
+	}
+	if err := VerifyWithTolerance(secret, testDeliveryID, headers.Timestamp, body, headers.Signature, now.Add(5*time.Minute+time.Nanosecond), 5*time.Minute); !errors.Is(err, ErrInvalidTimestamp) {
+		t.Fatalf("sub-second future skew error = %v", err)
+	}
+	if err := VerifyWithTolerance(secret, testDeliveryID, headers.Timestamp, body, headers.Signature, now.Add(-5*time.Minute-time.Nanosecond), 5*time.Minute); !errors.Is(err, ErrInvalidTimestamp) {
+		t.Fatalf("sub-second past skew error = %v", err)
+	}
+	if err := VerifyWithTolerance(secret, testDeliveryID, headers.Timestamp, body, headers.Signature, now, 0); !errors.Is(err, ErrInvalidTimestamp) {
+		t.Fatalf("zero tolerance error = %v", err)
+	}
+	if err := VerifyWithTolerance(secret, testDeliveryID, headers.Timestamp, body, headers.Signature, now, -time.Second); !errors.Is(err, ErrInvalidTimestamp) {
+		t.Fatalf("negative tolerance error = %v", err)
+	}
+	if err := VerifyWithTolerance(secret, testDeliveryID, headers.Timestamp, body, headers.Signature, now, time.Duration(math.MinInt64)); !errors.Is(err, ErrInvalidTimestamp) {
+		t.Fatalf("MinInt64 tolerance error = %v", err)
+	}
+}
+
+func TestVerifyWithToleranceExtremeTimestamps(t *testing.T) {
+	secret := []byte(testSecret)
+	body := []byte(`{"ok":true}`)
+	now := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
+
+	signRaw := func(ts string) string {
+		mac := hmac.New(sha256.New, secret)
+		mac.Write(CanonicalInput(testDeliveryID, ts, body))
+		return SignatureScheme + "," + base64.StdEncoding.EncodeToString(mac.Sum(nil))
+	}
+
+	overflowBoundary := fmt.Sprintf("%d", now.Unix()+9223372037)
+	cases := []struct {
+		name      string
+		timestamp string
+		clock     time.Time
+		tolerance time.Duration
+	}{
+		{"far future 12000000000", "12000000000", now, 5 * time.Minute},
+		{"max int64 timestamp", "9223372036854775807", now, 5 * time.Minute},
+		{"max int64 with max tolerance", "9223372036854775807", now, time.Duration(math.MaxInt64)},
+		{"exact int64 duration negation boundary", overflowBoundary, now, 5 * time.Minute},
+		{"epoch zero at 2026 clock", "0", now, 5 * time.Minute},
+		{"epoch zero at zero time clock", "0", time.Time{}, 5 * time.Minute},
+		{"just past +292y with max tolerance", overflowBoundary, now, time.Duration(math.MaxInt64)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sig := signRaw(tc.timestamp)
+			if err := VerifyWithTolerance(secret, testDeliveryID, tc.timestamp, body, sig, tc.clock, tc.tolerance); !errors.Is(err, ErrInvalidTimestamp) {
+				t.Fatalf("VerifyWithTolerance(%s) err = %v, want ErrInvalidTimestamp", tc.timestamp, err)
+			}
+		})
+	}
+
+	// Valid timestamp within MaxInt64 tolerance succeeds.
+	validTS := fmt.Sprintf("%d", now.Unix()+100)
+	if err := VerifyWithTolerance(secret, testDeliveryID, validTS, body, signRaw(validTS), now, time.Duration(math.MaxInt64)); err != nil {
+		t.Fatalf("valid timestamp with MaxInt64 tolerance rejected: %v", err)
 	}
 }

@@ -2,7 +2,7 @@
 
 ## Scope and safety
 
-This runbook covers the Bundle 1 PostgreSQL/RabbitMQ dispatch runtime, the Phase 6 management API, the Phase 7 ingestion API and the Phase 9 read-only delivery-history API. The API serves health endpoints, `POST /v1/events`, authenticated `/v1` endpoint/subscription management, the Phase 8A organization subscription lifecycle, and the Phase 9 event/delivery/attempt read routes; organization CRUD is absent. Local execution on 2026-11-24 passed PostgreSQL 18.7/RabbitMQ 4.4.1 and 4.3.8 integration, Linux unit race detection, and real blocked-AMQP-RPC race tests; Phase 7 added destination-policy, ingestion and pre-HTTP disposition coverage (2026-11-25). Hosted runs `45826121102` (push) and `45826131425` (pull request) passed for merged SHA `1128f1042e3d951265aa7a8479b2d42c19a7975d`; PR #1 merged as `2fa7eae66e3835c455bba6e4ca325ddae21e342e`. Stage 8C adds a reusable nightly workflow and a pinned `govulncheck` job; neither has run on GitHub yet. The remediation working tree passed a fresh disposable down-13/up migration drill locally; production HA/outage drills remain pending. golangci-lint v2.15.0 reports advisory findings; lint cleanliness is not claimed.
+This runbook covers the Bundle 1 PostgreSQL/RabbitMQ dispatch runtime, the Phase 6 management API, the Phase 7 ingestion API, the Phase 8A organization subscription lifecycle, the Phase 9 read-only delivery-history API, the Phase 10 manual delivery retry API, the Phase 11 read-only operational-observability API, the Phase 12 Go SDK / OpenAPI / receiver example / developer experience deliverables, and Phase 13 pre-production hardening. The API serves health endpoints, `POST /v1/events`, authenticated `/v1` endpoint/subscription/organization-subscription management, the Phase 9 event/delivery/attempt read routes, `POST /v1/deliveries/{delivery_id}/retry`, and the Phase 11 operational overview/endpoint-health routes; organization CRUD is absent. Local execution on 2026-11-24 passed PostgreSQL 18.7/RabbitMQ 4.4.1 and 4.3.8 integration, Linux unit race detection, and real blocked-AMQP-RPC race tests; subsequent Phases 7–12 passed hosted CI including a fresh disposable down-14/up migration proof, while production HA/outage drills remain pending. Advisory complexity/style lint (`golangci-lint run ./...`) remains separate from the blocking security lint gate (`.golangci-security.yml`).
 
 The database is authoritative. RabbitMQ carries durable, identifiers-only pointers; the DLQ is telemetry, not a work queue or replay source. Delivery is at-least-once, so destinations must deduplicate.
 
@@ -64,9 +64,9 @@ go run ./cmd/apikey revoke -organization <org-uuid> -id <key-uuid>
 
 `create` prints the raw token once; treat it as a secret and never paste command output into tickets or logs. The database stores an Argon2id PHC verifier, an 8-character prefix and scopes; there is no recovery path, so revoke and reissue a lost key. The CLI needs the PostgreSQL variables only.
 
-Authentication behaviour: missing or malformed `Authorization` returns `401`; a valid key without the required scope returns `403 insufficient_scope`; unknown prefixes still perform a dummy verification (no prefix oracle); revoked and expired keys fail verification. Suspended organizations may list/get, patch name/description, pause, soft-delete endpoints, deactivate subscriptions, rotate secrets, cancel the organization subscription and revoke API keys, but are denied endpoint creation, activation, URL/header changes, subscription create/reactivate, organization-subscription create/replace and API-key creation. Archived organizations may read under the existing policy but are denied every tenant management write, including endpoint changes/soft-delete, subscription create/reactivate/deactivate, organization-subscription changes/cancellation, rotation and API-key creation/revocation.
+Authentication behaviour: missing or malformed `Authorization` returns `401`; a valid key without the required scope returns `403 insufficient_scope`; unknown prefixes still perform a dummy verification (no prefix oracle); revoked and expired keys fail verification. Suspended organizations may list/get, patch name/description, pause, soft-delete endpoints, deactivate subscriptions, rotate secrets, cancel the organization subscription and revoke API keys, but are denied `POST /v1/events` ingestion, `POST /v1/deliveries/{delivery_id}/retry`, endpoint creation, activation, URL/header changes, subscription create/reactivate, organization-subscription create/replace and API-key creation. Archived organizations may read under the existing policy but are denied every tenant write, including `POST /v1/events`, `POST /v1/deliveries/{delivery_id}/retry`, endpoint changes/soft-delete, subscription create/reactivate/deactivate, organization-subscription changes/cancellation, rotation and API-key creation/revocation.
 
-Scopes: `endpoints:read` (list/get endpoints and subscriptions), `endpoints:write` (endpoint and subscription writes; implies read; does not grant rotation), `endpoints:secrets:rotate` (rotation only), `billing:read` (read the organization subscription and its history), `billing:write` (create, replace and cancel the organization subscription; implies billing read), `deliveries:read` (the Phase 9 event/delivery/attempt read routes only; independent of every other scope), `deliveries:retry` (`POST /v1/deliveries/{delivery_id}/retry` only; independent of `deliveries:read` and every other scope), `operations:read` (the two Phase 11 operational-observability routes only; independent of `deliveries:read` and every other scope), and `events:write` (`POST /v1/events`; default when no scopes are supplied). Unknown and wildcard values are ignored.
+Scopes: `endpoints:read` (list/get endpoints and subscriptions), `endpoints:write` (endpoint and subscription writes; implies read; does not grant rotation), `endpoints:secrets:rotate` (rotation only), `billing:read` (read the organization subscription and its history), `billing:write` (create, replace and cancel the organization subscription; implies billing read), `deliveries:read` (the Phase 9 event/delivery/attempt read routes only; independent of every other scope), `deliveries:retry` (`POST /v1/deliveries/{delivery_id}/retry` only; independent of `deliveries:read` and every other scope), `operations:read` (the two Phase 11 operational-observability routes only; independent of `deliveries:read` and every other scope), and `events:write` (`POST /v1/events`; default when `-scopes` is omitted at creation or a persisted scope array is empty). Explicit blank, unknown, or wildcard scope strings are rejected fail-closed at key creation, and a persisted row containing only unrecognized scopes grants zero privileges (`403 insufficient_scope`).
 
 ### Organization subscription lifecycle
 
@@ -144,12 +144,7 @@ using another key's cursor, changing filters between pages, or replaying an even
 (oldest first). New rows inserted ahead of an open listing are not seen by later pages of that listing; rows that
 were visible when a listing started are neither duplicated nor skipped.
 
-Event list rows contain `id`, `type`, `received_at`, `created_at` and a per-state `delivery_summary` count. Payloads
-and ingestion headers are only in the single-event response (`payload`, `destination_count`, up to 100 delivery
-summaries with `deliveries_truncated` when clamped). Delivery rows expose `state`, `attempt_count`, retry timing
-(`next_attempt_at`, `last_attempt_at`, `completed_at`), `last_response_status`, `in_progress` (derived from an
-unexpired dispatch lease) and at most 500 characters of sanitized `diagnostic`; the delivery detail adds
-`event_type`, `updated_at` and, for an active lease, `lease_expires_at`. Attempts expose only `attempt_number`,
+Event list rows contain `id`, `type`, `received_at`, `created_at` and a per-state `delivery_summary` count. Event payloads are returned only in the single-event response (`payload`, `destination_count`, up to 100 delivery summaries with `deliveries_truncated` when clamped); ingestion HTTP headers are never persisted or returned. Delivery summary rows expose `state`, `attempt_count`, retry timing (`next_attempt_at`, `last_attempt_at`, `completed_at`), `last_response_status`, `in_progress` (derived from an unexpired dispatch lease), `lease_expires_at` (when leased), and at most 500 characters of sanitized `diagnostic`; the delivery detail response adds `event_type` and `updated_at`. Attempts expose only `attempt_number`,
 `outcome`, `response_status`, `error_class`, bounded `error_message`, `duration_ms` and timestamps. Receiver URLs,
 request/response headers, response-body snippets, secret envelopes, API-key material and credential-bearing
 diagnostics are never returned; stored diagnostics pass the shared redactor (`[REDACTED]`) before truncation.
@@ -260,7 +255,7 @@ Reads return a strong `ETag` (`"hf1-…"`). PATCH and secret rotation require `I
 - stale tag or weak tag → `412 precondition_failed` with the current `ETag` header;
 - `*` → unconditional write.
 
-A PATCH whose fields equal the stored state performs no `UPDATE`, writes no audit row, ignores the ceiling and returns the current `ETag`. Concurrent writers surface as `412`, not as lost updates; re-read and retry. Unknown or reserved fields (`id`, `organization_id`, `secret`, `secret_encrypted`, `signing_scheme`, `timeout_ms`, `max_attempts`, timestamps) are rejected with `400`, as is a body above 1 MiB (`413 payload_too_large`).
+A PATCH whose fields equal the stored state performs no `UPDATE`, writes no audit row, ignores the ceiling and returns the current `ETag`. Concurrent writers surface as `412`, not as lost updates; re-read and retry. Malformed bodies, duplicate JSON object keys (`duplicate_json_key`), unknown fields, and reserved fields (`id`, `organization_id`, `secret`, `secret_encrypted`, `signing_scheme`, `timeout_ms`, `max_attempts`, timestamps) are rejected with `400`; request bodies above 1 MiB are rejected with `413 payload_too_large`.
 
 ### Organization subscription writes and ETags
 
@@ -299,11 +294,10 @@ Tenant isolation is path-based: a key may only address its own organization, and
 
 ### Readiness signals
 
-### Readiness signals
-
 ```bash
 curl -fsS http://127.0.0.1:8080/health/live
 curl -fsS http://127.0.0.1:8080/health/ready
+curl -fsS http://127.0.0.1:9090/metrics
 curl -fsS http://127.0.0.1:9091/metrics
 curl -fsS http://127.0.0.1:9092/metrics
 ```
@@ -336,7 +330,7 @@ Worker QoS is per-consumer with `global=false`. RabbitMQ 4.3.8 and 4.4.1 accepte
 
 ### HTTP/network uncertainty
 
-A timeout or lost completion response is not proof that the destination did not receive the request or that the database did not commit. The Worker records an uncertain/stale outcome as appropriate and may requeue. Expect duplicate delivery and use `X-HookFlow-Delivery-Id` plus `X-HookFlow-Dispatch-Sequence` for receiver-side deduplication.
+A timeout or lost completion response is not proof that the destination did not receive the request or that the database did not commit. The Worker records an uncertain/stale outcome as appropriate and may requeue. Expect duplicate delivery and deduplicate using the cryptographically signed `webhook-id` header for automatic retries of the same delivery, plus an application-owned event ID embedded inside the signed JSON payload for business-level deduplication across manual retry generations (never rely on unsigned `X-HookFlow-Event-Id` or `X-HookFlow-Dispatch-Sequence` headers for security-sensitive deduplication — see [webhook-signature-verification.md](../guides/webhook-signature-verification.md)).
 
 ## 4. Recovery and generation N+1
 
@@ -398,9 +392,9 @@ Draining permanently removes the broker copy but changes no Delivery or Outbox s
 
 Send `SIGTERM` (or `SIGINT` locally) to the process; do not use `kill -9` during normal operation.
 
-- API uses a 10-second graceful HTTP shutdown by default, then closes its database pool.
-- Publisher uses a 10-second shutdown wait. Uncommitted claims remain fenced/expire and are handled by T3 or later claims.
-- Worker uses a 35-second component wait; in-flight work has a budget of `LEASE_DURATION - SHUTDOWN_RESERVE` (20 seconds at defaults). Every processor goroutine is tracked. Settlement admission and force-stop share one mutex-protected state transition: once force-stop wins, no new pre-HTTP database or broker settlement can start. Admitted operations remain tracked until they actually return, and broker settlement is admitted atomically. The Worker never issues a normal nack. If the budget is exhausted, it force-cancels work and allows one further bounded cancellation drain (at most 10 seconds). Closing the channel requeues still-unacknowledged work. Cancellation also interrupts prefetch-semaphore admission so a full window cannot bypass the drain deadline. Broker settlement I/O runs outside the generation state lock so bounded channel/connection cleanup cannot be blocked by a stuck ACK/reject. PostgreSQL is closed only after `Consumer.Run` and every database-using component (Recovery and the idempotency sweep) have returned and the consumer is quiescent, including on timeout paths. If tracked work is still active at the deadline, shutdown reports failure and the process must terminate without explicitly closing PostgreSQL underneath that work; do not treat this as a clean shutdown.
+- API uses bounded HTTP server timeouts (`ReadHeaderTimeout=5s`, `ReadTimeout=15s`, `WriteTimeout=30s`, `IdleTimeout=60s`) and a 15-second default graceful HTTP shutdown, closes its metrics listener under a fresh bounded context, and closes PostgreSQL under a bounded deadline only after all active handlers have returned (if a stuck handler remains active at the deadline, the pool is left open and shutdown reports failure).
+- Publisher uses a 10-second shutdown wait, releases untouched claimed outbox rows back to `pending` under a fresh bounded cleanup context without consuming `attempts`, stops publishing a batch before lease expiry, and closes its broker session and PostgreSQL pool only after `Relay.Run` returns (otherwise leaving the pool open and reporting failure). Any uncommitted leases remain fenced and are handled by T3.
+- Worker dynamically derives its shutdown timeout from `(LEASE_DURATION - SHUTDOWN_RESERVE) + min(workBudget, 10s) + HOOKFLOW_RABBITMQ_CONNECT_TIMEOUT + 5s` with a 35-second floor (40 seconds at default 30-second lease); in-flight work has a budget of `LEASE_DURATION - SHUTDOWN_RESERVE` (20 seconds at defaults). Every processor goroutine is tracked. Settlement admission and force-stop share one mutex-protected state transition: once force-stop wins, no new database (`Complete`, pre-HTTP, lease release) or broker settlement can start. Admitted operations remain tracked until they actually return, and broker settlement is admitted atomically with connection deadline watching scoped strictly to AMQP settlement I/O (not per-delivery HTTP execution). The Worker never issues a normal nack. If the budget is exhausted, it force-cancels work and allows one further bounded cancellation drain (at most 10 seconds). Closing the channel requeues still-unacknowledged work. Cancellation also interrupts prefetch-semaphore admission so a full window cannot bypass the drain deadline. Broker settlement I/O runs outside the generation state lock so bounded channel/connection cleanup cannot be blocked by a stuck ACK/reject. PostgreSQL is closed only after `Consumer.Run` and every database-using component (Recovery and the idempotency sweep) have returned and the consumer is quiescent, including on timeout paths. If tracked work is still active at the deadline, shutdown reports failure and the process must terminate without explicitly closing PostgreSQL underneath that work; do not treat this as a clean shutdown.
 - Orchestration termination grace must exceed the Worker's worst-case drain and cleanup needs. A forced kill can cause redelivery and duplicate HTTP; receivers must deduplicate.
 
 After restart, verify migrations (`go run ./cmd/migrate version`), PostgreSQL readiness, RabbitMQ topology/policy, Publisher/Worker ready metrics and Recovery logs. A dirty migration state is preserved for inspection; do not force it.
@@ -435,17 +429,18 @@ Pushes, pull requests, manual dispatches, and the daily `02:17 UTC` [nightly wor
 
 | Job | Behavior | Tool / Pin | Purpose |
 | --- | --- | --- | --- |
-| `quality` | Blocking | Go from `go.mod` | `gofmt -l .`, `go vet ./...`, `go build ./...`, unit tests, `go mod verify`, `go mod tidy -diff`. |
-| `security-lint` | Blocking | `golangci-lint v2.15.0` (`.golangci-security.yml`) | Enforces `gosec`, `bidichk`, `bodyclose`, `sqlclosecheck`, `errcheck`, `errorlint`, `govet`, `nilerr`, `noctx`, `nolintlint`, `staticcheck`, `ineffassign`, `durationcheck`, and `depguard` without `continue-on-error`. |
+| `quality` | Blocking | Go from `go.mod` | `gofmt -l .`, `go vet ./...`, `go build ./...`, unit tests, `go mod verify`, `go mod tidy -diff` across the root module, `sdk/go`, and `examples/webhook-receiver`. |
+| `openapi` | Blocking | `vacuum` + Go contract tests | Lints `api/openapi.yaml` (`vacuum lint --fail-severity warn`) and executes `./test/contract/...` verifying OpenAPI route/schema/SDK parity. |
+| `security-lint` | Blocking | `golangci-lint v2.15.0` (`.golangci-security.yml`) | Enforces `gosec`, `bidichk`, `bodyclose`, `sqlclosecheck`, `errcheck`, `errorlint`, `govet`, `nilerr`, `noctx`, `nolintlint`, `staticcheck`, `ineffassign`, `durationcheck`, and `depguard` (including per-module isolation across all 11 `internal/modules/*` packages) across root, `sdk/go`, and `examples/webhook-receiver` without `continue-on-error`. |
 | `secrets` | Blocking | `gitleaks v8.30.1` (`.gitleaks.toml`) | Scans checked-out files and Git history with `--redact=100`, including custom rules for `whsec_`, `hfse1.`, API keys, Argon2id PHC hashes, File KEK keyrings, AMQP/PostgreSQL credential URIs, and password assignments. |
 | `workflow-security` | Blocking | `zizmor v1.33.1` | Audits `.github/workflows` with `--persona=pedantic --strict-collection` for permissions, SHA pinning, template injection, and self-repository safety. |
 | `container-config-security` | Blocking | `trivy v0.76.2` (`trivy.yaml`, `.trivy/policies/`) | Blocks HIGH/CRITICAL Compose/IaC misconfigurations (`HF-COMPOSE-001`..`006` plus future Dockerfiles/manifests) and fixed CRITICAL OS CVEs across all `@sha256` pinned service images; publishes full OS+library HIGH/CRITICAL findings to `$GITHUB_STEP_SUMMARY`. |
 | `shell-checks` | Blocking | `shellcheck v0.11.0` | Runs `shellcheck scripts/*.sh` and static safety checks in `scripts/dev-db_test.sh`. |
-| `vulnerability` | Blocking | `govulncheck v1.10.0` | Fails on reachable (symbol) Go vulnerabilities; publishes unreachable package/module findings to `$GITHUB_STEP_SUMMARY` without editing `go.mod`/`go.sum`. |
+| `vulnerability` | Blocking | `govulncheck v1.10.0` | Fails on reachable (symbol) Go vulnerabilities across root, `sdk/go`, and `examples/webhook-receiver`; publishes unreachable package/module findings to `$GITHUB_STEP_SUMMARY` without editing `go.mod`/`go.sum`. |
 | `jcs-conformance` | Blocking | Go + Node.js | RFC 8785 fixtures, V8 conformance (`-tags=v8conf`), and 60s bounded `FuzzCanonicalize` with a zero-execution guard. |
 | `secrets-fuzz` | Blocking | Go | 45s bounded `FuzzDecode` against the `hfse1.` secret envelope parser with a zero-execution guard. |
 | `integration` | Blocking | Pinned Postgres 18 + RabbitMQ 4.4.1 / 4.3.8 | Runs `-tags=integration` with zero-skip enforcement and down-14/up migration proof; the RabbitMQ `4.4.1` leg runs with `CGO_ENABLED=1` and `-race`. |
-| `race` | Blocking | Go (`CGO_ENABLED=1`) | Fast unit-suite race detector (`go test -race ./... -count=1`). |
+| `race` | Blocking | Go (`CGO_ENABLED=1`) | Fast unit-suite race detector (`go test -race ./... -count=1`) across root, `sdk/go`, and `examples/webhook-receiver`. |
 | `lint` | Advisory | `golangci-lint v2.15.0` (`.golangci.yml`) | Runs complexity and style checks (`cyclop`, `funlen`, `gocognit`, `nestif`, `revive`, etc.) separately with `continue-on-error: true` so analyzers are not duplicated and complexity debt never weakens security gates. |
 
 Workflows use top-level `permissions: contents: read`, `persist-credentials: false` on every checkout, full 40-char commit-SHA-pinned third-party actions, SHA-256 checksum verification for downloaded CLI binaries, and no repository secrets. Service-container credentials are disposable CI-only values and are never echoed.
@@ -455,14 +450,26 @@ Workflows use top-level `permissions: contents: read`, `persist-credentials: fal
 Install official release binaries pinned to the versions above and verify their SHA-256 checksums before use. Run checks from the repository root:
 
 ```bash
-# Blocking Go security & correctness linters
+# Blocking Go security & correctness linters (root, SDK, example)
 golangci-lint run --config .golangci-security.yml ./...
+(cd sdk/go && golangci-lint run --config ../../.golangci-security.yml ./...)
+(cd examples/webhook-receiver && golangci-lint run --config ../../.golangci-security.yml ./...)
+
+# OpenAPI contract tests & spec lint
+go test -count=1 ./test/contract/...
+vacuum lint --fail-severity warn api/openapi.yaml
+
+# Standalone Go SDK & example receiver unit tests
+(cd sdk/go && go test -count=1 ./...)
+(cd examples/webhook-receiver && go test -count=1 ./...)
 
 # Advisory complexity/style linters
 golangci-lint run ./...
 
 # Go vulnerability analysis
 govulncheck -show=verbose ./...
+(cd sdk/go && govulncheck -show=verbose ./...)
+(cd examples/webhook-receiver && govulncheck -show=verbose ./...)
 
 # Secret scanning (scans Git commits or staged changes; never point `gitleaks dir` at an untracked local .env)
 gitleaks git --config .gitleaks.toml --redact=100 .

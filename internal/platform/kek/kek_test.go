@@ -409,3 +409,46 @@ func TestMemoryProviderMatchesFileProviderSemantics(t *testing.T) {
 		t.Fatalf("cancellation error = %v", err)
 	}
 }
+
+func TestFileProviderAllowedKIDsEnforcedAndPruned(t *testing.T) {
+	path := writeKeyring(t, keyringJSON("kek-2", map[string][]byte{
+		"kek-1": testKey(0x01),
+		"kek-2": testKey(0x02),
+		"kek-3": testKey(0x03),
+	}))
+	unrestricted, err := NewFileProvider(path, "kek-1", FileOptions{})
+	if err != nil {
+		t.Fatalf("unrestricted NewFileProvider: %v", err)
+	}
+	wrappedK1, err := unrestricted.Wrap(context.Background(), testKey(0x41), testWrapContext)
+	if err != nil {
+		t.Fatalf("Wrap kek-1: %v", err)
+	}
+
+	// Only kek-2 is allowlisted: kek-1 and kek-3 must be pruned and rejected on Unwrap.
+	restricted, err := NewFileProvider(path, "kek-2", FileOptions{AllowedKIDs: []string{"kek-2"}})
+	if err != nil {
+		t.Fatalf("restricted NewFileProvider: %v", err)
+	}
+	if _, err := restricted.Unwrap(context.Background(), wrappedK1, testWrapContext); !errors.Is(err, ErrUnknownKID) {
+		t.Fatalf("disallowed retired kid Unwrap error = %v, want ErrUnknownKID", err)
+	}
+	wrappedK2, err := restricted.Wrap(context.Background(), testKey(0x42), testWrapContext)
+	if err != nil {
+		t.Fatalf("Wrap kek-2: %v", err)
+	}
+	if _, err := restricted.Unwrap(context.Background(), wrappedK2, testWrapContext); err != nil {
+		t.Fatalf("allowed kid Unwrap error = %v", err)
+	}
+
+	// Invalid, absent, or current-excluding AllowedKIDs must fail construction.
+	if _, err := NewFileProvider(path, "kek-2", FileOptions{AllowedKIDs: []string{"kek-2", "missing"}}); !errors.Is(err, ErrKeyring) {
+		t.Fatalf("missing allowed kid error = %v, want ErrKeyring", err)
+	}
+	if _, err := NewFileProvider(path, "kek-2", FileOptions{AllowedKIDs: []string{"kek-2", "bad kid"}}); !errors.Is(err, ErrKeyring) {
+		t.Fatalf("malformed allowed kid error = %v, want ErrKeyring", err)
+	}
+	if _, err := NewFileProvider(path, "kek-2", FileOptions{AllowedKIDs: []string{"kek-1"}}); !errors.Is(err, ErrKeyring) {
+		t.Fatalf("current kid outside allowlist error = %v, want ErrKeyring", err)
+	}
+}

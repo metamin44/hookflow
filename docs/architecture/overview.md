@@ -1,7 +1,9 @@
 # HookFlow — Architecture Overview
 
-> **Status (documentation revision 22, Phase 10):** approved architecture, with the implementation status that
-> follows M1-E Phase 2.1 recorded in §16. Revision 16 remains the last design-approval revision — it is the **U1
+> **Status (documentation revision 23, Phases 11–13):** approved architecture, with the implementation status that
+> follows M1-E Phase 2.1 recorded in §16 (extended through Phase 11 operational observability, Phase 12 Go SDK /
+> OpenAPI 3.1.0 / developer experience, and Phase 13 pre-production hardening; see also `README.md`, `api/openapi.yaml`,
+> and `docs/operations/runbook.md`). Revision 16 remains the last design-approval revision — it is the **U1
 > approval round** (application-side UUIDv7; the owner approved it in §11 item 34 and the row is retained and
 > marked **Approved (revision 16)**, while revision 15's premature claim is corrected in §11 items 33–34,
 > §12.14 and §12.15). Revision 14's approvals stand unchanged — U47, U48, U30 **only** for its Go-toolchain
@@ -10,7 +12,7 @@
 > recorded in §12.16 (A1–A10, B1–B6), §12.17 (F3-A/F3-B/F3-C/F8) and §12.18 (Recovery expiry precedence,
 > 2026-11-23). Phase 10's authorized manual-delivery-retry implementation is recorded in §16.15; it adds
 > migration unit 14 and the 14th table (`delivery_retry_requests`) without changing the approved relationship
-> inventory beyond the lineage edges it documents.
+> inventory beyond the lineage edges it documents. Phases 11–13 add no new schema migrations or tables.
 >
 > **The repository is no longer documentation-only.** The Go module `github.com/metamin44/hookflow` exists
 > (`go.mod`, `go.sum`), `db/migrations/` contains the 14 approved units as paired up/down files, and the
@@ -367,7 +369,7 @@ distinct `main` package under `cmd/`; shared logic lives in `internal/modules/*`
 
 | Process | Role | Responsibilities | Failure posture |
 | --- | --- | --- | --- |
-| `api` | Modular monolith HTTP service (Echo) | AuthN/AuthZ, API key lifecycle, organization/endpoint/routing-rule CRUD (including the live-endpoint ceiling check on create), subscription plan reads, **event ingestion: claim the idempotency key, then insert `events` + derived `deliveries` + `outbox_messages` in one transaction, respond `202` only after commit**, history reads | Horizontally scalable, stateless; no background work in the request path |
+| `api` | Modular monolith HTTP service (stdlib `net/http`) | AuthN/AuthZ, API key lifecycle, organization/endpoint/routing-rule CRUD (including the live-endpoint ceiling check on create), subscription plan reads, **event ingestion: claim the idempotency key, then insert `events` + derived `deliveries` + `outbox_messages` in one transaction, respond `202` only after commit**, history reads, manual delivery retry, and operational observability | Horizontally scalable, stateless; no background work in the request path |
 | `outbox-publisher` | Transactional outbox relay | Claims `pending` rows only (`FOR UPDATE SKIP LOCKED`) under a per-cycle budget, publishes to RabbitMQ, commits `published` under the lease fence, and reaps its own expired leases; the Recovery Sweep alone re-arms `failed` rows | Crash-safe: nothing is acknowledged before the broker confirms; unpublished rows stay claimable, and a fenced zero-row update writes nothing |
 | `worker` | Delivery consumer | Loads the delivery and its snapshot, executes the HTTP call, records `delivery_attempts`, updates `deliveries` state, **enqueues the next retry as a new `outbox_messages` row**, and — since U43 — runs the **expired-idempotency-record sweep** on a 1-minute ticker (batch 500, max 5 batches per tick, its own short transaction per batch) | Idempotent per `(event_id, endpoint_id)`; unacked messages are redelivered, so at-least-once is accepted. Sweep failure is logged and counted and never affects acceptance or delivery |
 
@@ -378,66 +380,74 @@ every replica because the batch claim uses `FOR UPDATE SKIP LOCKED`, so no leade
 implementation package for the ticker is an implementation-phase choice; **no directory is added in this
 phase**.
 
-**Implementation status (2026-11-24, Phase 6; extended by Phase 7):** the Publisher and Worker process loops exist,
+**Implementation status (updated through Phase 13):** the Publisher and Worker process loops exist,
 including application-managed reconnect, generation fencing and worker-hosted Recovery scheduling. The API serves
-health, the authenticated management API (endpoint/subscription CRUD, secret rotation, API-key auth) and, since
-Phase 7, the authenticated `POST /v1/events` ingestion route with transactional fan-out (§16.10). The Worker decrypts
-allowlisted endpoint secrets and signs requests with Standard Webhooks v1; empty-secret snapshots send unsigned HTTP
-only when the development-only unsigned gate is enabled (`HOOKFLOW_DEPLOYMENT_MODE=development` +
+health, the authenticated management API (endpoint/subscription CRUD, secret rotation, organization subscriptions,
+API-key auth), `POST /v1/events` ingestion with transactional fan-out (§16.10), read-only history routes (Phase 9),
+manual delivery retry (Phase 10), and read-only operational observability (Phase 11), plus the standalone Go SDK
+(`sdk/go`), OpenAPI 3.1.0 specification (`api/openapi.yaml`), and example receiver (`examples/webhook-receiver`,
+Phase 12). The Worker decrypts allowlisted endpoint secrets (enforcing `HOOKFLOW_SECRET_ALLOWED_KIDS` at both load
+and unwrap time) and signs requests with Standard Webhooks v1; empty-secret snapshots send unsigned HTTP only when
+the development-only unsigned gate is enabled (`HOOKFLOW_DEPLOYMENT_MODE=development` +
 `HOOKFLOW_ALLOW_UNSIGNED_DELIVERY=true`). Nonempty secrets that fail decryption are dispositioned without HTTP.
-See §16.8 and §16.10.
+See §16 and `docs/operations/runbook.md`.
 
 ## 4. Repository layout
 
 ```text
-cmd/                    main packages: api/, worker/, outbox-publisher/   (implemented; migrate/ also exists — §16)
+api/                    OpenAPI 3.1.0 specification (openapi.yaml)
+cmd/                    main packages: api/, worker/, outbox-publisher/, migrate/, apikey/, dev-keyring/
+examples/               runnable examples (webhook-receiver/ standalone Go module)
 internal/
   app/                  application service / use-case layer (U39 + U40 approved): cross-module
-                        orchestration and the shared Unit of Work. Implemented subset since M1-E:
-                        delivery/, disposition/, idempotency/, outbox/, publisher/, recovery/, worker/ (§16)
+                        orchestration and the shared Unit of Work (accesskeys/, delivery/, disposition/,
+                        event/, idempotency/, management/, outbox/, publisher/, recovery/, worker/)
     event/              package eventapp (U28) - event acceptance use case: event insert,
-                        subscription lookup, delivery creation and outbox insert in ONE transaction;
-                        also the owner of the endpoint ceiling lock-count-write protocol
-                        (implemented in Phase 7 with the authenticated `POST /v1/events` route;
-                        overview §16.10)  modules/              feature-oriented, horizontally independent packages
-    auth/               identity, token issuance/validation, RBAC enforcement
-    organization/       tenants, membership
-    apikey/             issuance, hashing, rotation, revocation, scoping
-    endpoint/           destination registry, soft delete, encrypted secret custody
-    event/              package event - ingestion validation, idempotency keys, destination
-                        resolution and the repositories the use case drives (no status column on
-                        events - U36 approved); orchestrated from package eventapp, never the reverse
-                        (§4.1 rule 4)
-    subscription/       BOTH routing rules (endpoint_subscriptions) and the commercial
-                        subscription record (organization_subscriptions)
-    delivery/           delivery state machine — the only processing-state machine in the system
-                        (U36), attempts, retry policy, HTTP executor, retry-message enqueue
+                        idempotency link, delivery creation and outbox insert in ONE transaction
+  modules/              feature-oriented, horizontally independent domain packages (enforced via depguard)
+    apikey/             issuance, Argon2id hashing, revocation, strict scoping
     audit/              append-only audit trail writer/reader
+    auth/               identity / auth helpers
+    delivery/           delivery domain types and state helpers
+    endpoint/           destination registry, soft delete, encrypted secret custody, Contract A ETags
+    event/              package event - ingestion validation, canonical fingerprint, destination matching
+    history/            read-only event/delivery/attempt keyset-paginated history queries
+    operations/         read-only derived operational overview & endpoint health aggregates
+    organization/       tenants, lock/status queries
+    orgsubscription/    organization commercial subscription period lifecycle
+    subscription/       exact-match routing rules (endpoint_subscriptions)
   platform/             technical concerns, no business rules
-    database/           pgx pool, migration runner wiring, Unit of Work / Tx helpers (U39)
+    config/             environment-driven configuration loading and validation
+    database/           pgx pool, migration runner wiring
+    destination/        OD-4 SSRF destination policy and pinned dialer
+    diagnostics/        credential-scrubbing bounded diagnostic helpers
+    http/               stdlib net/http server, bounded timeouts, health endpoints
+    id/                 RFC 9562 UUIDv7 generator
+    jcs/                RFC 8785 JSON canonicalization and I-JSON validator
+    kek/                KEK provider boundary (development local-file provider)
+    logger/             placeholder (.gitkeep)
     messaging/          RabbitMQ connection, topology, policy, publish/consume helpers
-    config/             environment-driven configuration loading and validation, incl.
-                        HOOKFLOW_MAX_ACTIVE_ENDPOINTS_PER_ORG (U37)
     observability/      process-local, low-cardinality metrics and optional listener
-    logger/             structured logging and request context
-    http/               Echo server, middleware, error mapping, health endpoints
-  shared/               cross-cutting primitives (ids, time, errors)
+    secrets/            hfse1. AES-256-GCM envelope codec and binary AAD builder
+    signing/            Standard Webhooks v1 HMAC-SHA256 signer/verifier
+  shared/               cross-cutting zero-dependency primitives (eventtype/)
+sdk/go/                 standalone zero-dependency official Go SDK module (client + webhook verifier)
 db/
   migrations/           paired up/down SQL migrations (all 14 units exist — §16)
-  queries/              sqlc query files              (still empty)
-docs/architecture/      this documentation set
-deployments/            manifests                     (still empty)
-scripts/                developer/operational scripts  (implemented: dev-db.sh, migrate.sh)
-test/integration/       Bundle 1 cross-process integration tests (package integration tests also live beside packages)
-.github/workflows/      CI definitions                (D7 quality/integration/race/advisory-lint jobs)
+  queries/              sqlc query files              (placeholder)
+docs/                   architecture/, guides/, operations/
+deployments/            manifests                     (placeholder)
+scripts/                developer/operational scripts (dev.sh, dev-db.sh, dev-keyring.sh, migrate.sh)
+test/                   contract/ (OpenAPI + SDK parity) and integration/ (cross-process suites)
+.github/workflows/      CI and nightly security/quality/openapi/integration/race workflows
 ```
 
-The tree above is the approved target layout, not a claim that every directory is populated. `internal/app/`
-and `internal/app/event/` were added by U40; since M1-E Phase 2.1 the implemented packages are the subset
-listed in §16, and `internal/app/event/`, `internal/modules/*`, `internal/platform/logger` and
-`internal/shared` remain `.gitkeep` placeholders. `internal/platform/messaging` and `observability` are now implemented. Empty directories are held in Git with a `.gitkeep`
-placeholder only. All paths above sit under the module path `github.com/metamin44/hookflow` (U26);
-package names are given where they differ from the directory name (§4.2).
+The tree above reflects the current repository layout. `internal/app/*`, `internal/modules/*`,
+`internal/shared/eventtype`, `sdk/go`, `api/openapi.yaml`, and `examples/webhook-receiver` are implemented; only
+`db/queries/`, `deployments/`, and `internal/platform/logger/` remain `.gitkeep` placeholders. All root-module
+packages sit under `github.com/metamin44/hookflow` (U26), with `sdk/go` (`github.com/metamin44/hookflow/sdk/go`)
+and `examples/webhook-receiver` as standalone Go modules. Package names are given where they differ from the
+directory name (§4.2).
 
 ### 4.1 Package and dependency rules
 
@@ -863,7 +873,8 @@ static text per code above.
   the atomicity guarantee, so the pattern has to be uniform rather than per-module.
 * **Backpressure**: shed load with 429 before outbox lag crosses a threshold; the metric and limit are
   unspecified (U19 covers whether plan limits participate).
-* **Observability hooks**: `/healthz` and `/readyz` per process, outbox depth and age, delivery
+* **Observability hooks**: `/health/live` and `/health/ready` on `cmd/api` plus optional process-local `/metrics`
+  listeners (`HOOKFLOW_METRICS_ADDR`) across API, Publisher, and Worker, outbox depth and age, delivery
   success rate, attempt latency histogram; structured logs carry `organization_id`, `event_id`,
   `delivery_id`, `attempt` — never secrets and never payload bodies. Metric labels stay low-cardinality:
   entity ids appear in structured logs, never as metric labels (RB-6). Added with U43: rows deleted per sweep
@@ -901,8 +912,10 @@ static text per code above.
   only the encrypted copy-to-delivery snapshot. The DEK is configured outside the database and is never a
   column, a log field, or a fixture. Under the approved U33 snapshot each `deliveries` row also carries an
   encrypted copy, which widens where a decryptable secret exists. The copy-to-delivery snapshot is the
-  chosen storage shape (A8, 2026-11-22); envelope format, key-version representation, DEK custody and the
-  rotation policy remain **open under U6**.
+  chosen storage shape (A8, 2026-11-22). *(Current status per Revision 20: D6-A…D6-G architecture is
+  **OWNER APPROVED** (2026-11-24) and the development runtime implements the `hfse1.` AES-256-GCM envelope
+  format, 64-byte binary AAD, and local-file KEK provider; production KMS/Vault custody and automated
+  retirement/rewrap tooling remain **NOT IMPLEMENTED**.)*
 * **These two models must not be conflated.** A reviewer seeing "secret column" on both tables should
   find the reason stated in the schema document, not discover it in code.
 * **An identifier is not a credential (U1 approved, revision 16).** Every entity id is an
@@ -917,10 +930,11 @@ static text per code above.
   endpoint's own secret (U25), and the ingestion digest is over `{"event_type", "payload"}` (U41), which
   contains no id at all. Whether the delivery-side canonical string names an id is U25's open question, and
   nothing about U1 pre-decides it.
-* **Signature scheme**: HMAC over a timestamp plus body digest, with signature and timestamp headers
-  so consumers can reject **delivery** replays — a different concern from the ingestion idempotency key
-  below, and the two must not be conflated in code or docs. Header names, canonical string, and rotation
-  overlap unresolved (U25).
+* **Signature scheme**: Standard Webhooks v1 HMAC-SHA256 over `webhook-id + "." + webhook-timestamp + "." + rawBody`,
+  with `webhook-id`, `webhook-timestamp`, and `webhook-signature` (`v1,<base64>`) headers so consumers can
+  reject **delivery** replays — a different concern from the ingestion idempotency key below, and the two
+  must not be conflated in code or docs. *(Owner-approved as U25-A…U25-D in Revision 20 and implemented in
+  `internal/platform/signing` and `sdk/go/webhook`; see `docs/guides/webhook-signature-verification.md`.)*
 * **Idempotency stores a fingerprint, not a body.** `idempotency_records.request_hash` is
   `SHA-256(UTF-8(RFC 8785 JCS of {"event_type", "payload"}))` (U41 approved), so replay detection never
   requires retaining raw request payloads outside the `events` row. The input deliberately excludes
@@ -1024,13 +1038,12 @@ Phase 10 adds four ERD lines — the organization→retry-request edge, the two 
 
 ## 10. Verification and quality plan (for the next phases)
 
-**Implementation status (Phase 7, 2026-11-25).** This section originated as the plan. §16 records the
-implemented database, Publisher, Worker, messaging, Recovery, metrics, configuration and Phase 7 ingestion
-tests, including PostgreSQL and RabbitMQ integration test files; §16.10 holds the Phase 7 evidence. The
-acceptance and ingestion tests described below are implemented where §16.10 or the named test file records an
-implementation, and remain plan material only where no implementation is recorded. D7 defines pinned
-PostgreSQL 18 and RabbitMQ 4.4.1/4.3.8 GitHub service-container jobs, but no hosted run has executed them and
-no pass is claimed.
+**Implementation status (updated through Phase 13):** This section originated as the plan. §16 records the
+implemented database, Publisher, Worker, messaging, Recovery, metrics, configuration, management, ingestion,
+history, retry, and operations tests. Hosted GitHub Actions CI (`.github/workflows/ci.yml`) has executed and
+passed on `main` across quality, OpenAPI/contract validation, blocking security lint, secret/workflow/container
+scanning, JCS conformance, fuzzing, race detection, and pinned PostgreSQL 18 + RabbitMQ 4.4.1/4.3.8 integration
+suites (including down-14/up migration proof). See `docs/operations/runbook.md` §9 for the active CI gate table.
 
 Unit tests for pure logic: idempotency branch resolution (replay / 409 / expired takeover), request
 fingerprint canonicalization (U41 approved, so the cases are now fixed: same members in a different

@@ -42,6 +42,105 @@ linters:
           deny:
             - pkg: github.com/metamin44/hookflow/internal/app
               desc: domain modules must not import the application layer
+        module-apikey-isolated:
+          list-mode: lax
+          files:
+            - "**/internal/modules/apikey/**"
+          allow:
+            - github.com/metamin44/hookflow/internal/modules/apikey
+          deny:
+            - pkg: github.com/metamin44/hookflow/internal/modules
+              desc: domain modules must not import sibling domain modules
+        module-audit-isolated:
+          list-mode: lax
+          files:
+            - "**/internal/modules/audit/**"
+          allow:
+            - github.com/metamin44/hookflow/internal/modules/audit
+          deny:
+            - pkg: github.com/metamin44/hookflow/internal/modules
+              desc: domain modules must not import sibling domain modules
+        module-auth-isolated:
+          list-mode: lax
+          files:
+            - "**/internal/modules/auth/**"
+          allow:
+            - github.com/metamin44/hookflow/internal/modules/auth
+          deny:
+            - pkg: github.com/metamin44/hookflow/internal/modules
+              desc: domain modules must not import sibling domain modules
+        module-delivery-isolated:
+          list-mode: lax
+          files:
+            - "**/internal/modules/delivery/**"
+          allow:
+            - github.com/metamin44/hookflow/internal/modules/delivery
+          deny:
+            - pkg: github.com/metamin44/hookflow/internal/modules
+              desc: domain modules must not import sibling domain modules
+        module-endpoint-isolated:
+          list-mode: lax
+          files:
+            - "**/internal/modules/endpoint/**"
+          allow:
+            - github.com/metamin44/hookflow/internal/modules/endpoint
+          deny:
+            - pkg: github.com/metamin44/hookflow/internal/modules
+              desc: domain modules must not import sibling domain modules
+        module-event-isolated:
+          list-mode: lax
+          files:
+            - "**/internal/modules/event/**"
+          allow:
+            - github.com/metamin44/hookflow/internal/modules/event
+          deny:
+            - pkg: github.com/metamin44/hookflow/internal/modules
+              desc: domain modules must not import sibling domain modules
+        module-history-isolated:
+          list-mode: lax
+          files:
+            - "**/internal/modules/history/**"
+          allow:
+            - github.com/metamin44/hookflow/internal/modules/history
+          deny:
+            - pkg: github.com/metamin44/hookflow/internal/modules
+              desc: domain modules must not import sibling domain modules
+        module-operations-isolated:
+          list-mode: lax
+          files:
+            - "**/internal/modules/operations/**"
+          allow:
+            - github.com/metamin44/hookflow/internal/modules/operations
+          deny:
+            - pkg: github.com/metamin44/hookflow/internal/modules
+              desc: domain modules must not import sibling domain modules
+        module-organization-isolated:
+          list-mode: lax
+          files:
+            - "**/internal/modules/organization/**"
+          allow:
+            - github.com/metamin44/hookflow/internal/modules/organization
+          deny:
+            - pkg: github.com/metamin44/hookflow/internal/modules
+              desc: domain modules must not import sibling domain modules
+        module-orgsubscription-isolated:
+          list-mode: lax
+          files:
+            - "**/internal/modules/orgsubscription/**"
+          allow:
+            - github.com/metamin44/hookflow/internal/modules/orgsubscription
+          deny:
+            - pkg: github.com/metamin44/hookflow/internal/modules
+              desc: domain modules must not import sibling domain modules
+        module-subscription-isolated:
+          list-mode: lax
+          files:
+            - "**/internal/modules/subscription/**"
+          allow:
+            - github.com/metamin44/hookflow/internal/modules/subscription
+          deny:
+            - pkg: github.com/metamin44/hookflow/internal/modules
+              desc: domain modules must not import sibling domain modules
         platform-not-features:
           files:
             - "**/internal/platform/**"

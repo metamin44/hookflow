@@ -91,18 +91,36 @@ func envOrDefault(name, fallback string) string {
 	return fallback
 }
 
+type dedupeStatus int
+
+const (
+	dedupeAcquired dedupeStatus = iota
+	dedupeInFlight
+	dedupeDuplicate
+)
+
+type dedupeEntry struct {
+	inFlight  bool
+	expiresAt time.Time
+}
+
 // demoInMemoryDeduplicator provides bounded, concurrency-safe delivery-level
 // deduplication strictly for local demonstration.
 //
+// It tracks in-flight claims separately from completed deliveries so that a
+// failed business handler never poisons deduplication state and concurrent
+// duplicate requests cannot execute business logic simultaneously.
+//
 // DO NOT USE IN PRODUCTION: process restarts or multiple replicas lose this
 // state. Use durable shared storage (for example, a PostgreSQL table with a
-// UNIQUE constraint on delivery_id) in production.
+// UNIQUE constraint on delivery_id inserted inside the same transaction as
+// your business writes) in production.
 type demoInMemoryDeduplicator struct {
 	mu       sync.Mutex
 	ttl      time.Duration
 	maxItems int
 	now      func() time.Time
-	seen     map[string]time.Time
+	entries  map[string]dedupeEntry
 }
 
 func newDemoInMemoryDeduplicator(ttl time.Duration, maxItems int, now func() time.Time) *demoInMemoryDeduplicator {
@@ -113,46 +131,81 @@ func newDemoInMemoryDeduplicator(ttl time.Duration, maxItems int, now func() tim
 		ttl:      ttl,
 		maxItems: maxItems,
 		now:      now,
-		seen:     make(map[string]time.Time),
+		entries:  make(map[string]dedupeEntry),
 	}
 }
 
-// MarkIfNew records deliveryID if unseen (or expired) and returns true when
-// deliveryID was already seen within TTL.
-func (d *demoInMemoryDeduplicator) MarkIfNew(deliveryID string) (duplicate bool) {
+// Begin attempts to claim deliveryID for processing.
+//   - dedupeDuplicate: deliveryID already completed within TTL.
+//   - dedupeInFlight:  another request is currently processing deliveryID.
+//   - dedupeAcquired:  caller owns deliveryID and MUST call Complete or Abort.
+func (d *demoInMemoryDeduplicator) Begin(deliveryID string) dedupeStatus {
 	now := d.now()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if exp, ok := d.seen[deliveryID]; ok && exp.After(now) {
-		return true
+	if entry, ok := d.entries[deliveryID]; ok {
+		if entry.inFlight {
+			return dedupeInFlight
+		}
+		if entry.expiresAt.After(now) {
+			return dedupeDuplicate
+		}
+		delete(d.entries, deliveryID)
 	}
-	if len(d.seen) >= d.maxItems {
+	if len(d.entries) >= d.maxItems {
 		d.evictLocked(now)
 	}
-	d.seen[deliveryID] = now.Add(d.ttl)
-	return false
+	d.entries[deliveryID] = dedupeEntry{inFlight: true}
+	return dedupeAcquired
+}
+
+// Complete marks a claimed deliveryID as durably processed for TTL.
+func (d *demoInMemoryDeduplicator) Complete(deliveryID string) {
+	now := d.now()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	d.entries[deliveryID] = dedupeEntry{
+		inFlight:  false,
+		expiresAt: now.Add(d.ttl),
+	}
+}
+
+// Abort releases an in-flight claim after a processing failure or panic so
+// HookFlow's automatic retry can process the delivery. Completed entries are
+// never removed by Abort.
+func (d *demoInMemoryDeduplicator) Abort(deliveryID string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if entry, ok := d.entries[deliveryID]; ok && entry.inFlight {
+		delete(d.entries, deliveryID)
+	}
 }
 
 func (d *demoInMemoryDeduplicator) evictLocked(now time.Time) {
-	for k, exp := range d.seen {
-		if !exp.After(now) {
-			delete(d.seen, k)
+	for k, entry := range d.entries {
+		if !entry.inFlight && !entry.expiresAt.After(now) {
+			delete(d.entries, k)
 		}
 	}
-	if len(d.seen) < d.maxItems {
+	if len(d.entries) < d.maxItems {
 		return
 	}
 	var oldestKey string
 	var oldestTime time.Time
-	for k, exp := range d.seen {
-		if oldestKey == "" || exp.Before(oldestTime) {
+	for k, entry := range d.entries {
+		if entry.inFlight {
+			continue
+		}
+		if oldestKey == "" || entry.expiresAt.Before(oldestTime) {
 			oldestKey = k
-			oldestTime = exp
+			oldestTime = entry.expiresAt
 		}
 	}
 	if oldestKey != "" {
-		delete(d.seen, oldestKey)
+		delete(d.entries, oldestKey)
 	}
 }
 
@@ -191,27 +244,49 @@ func newMux(verifier *webhook.Verifier, deduper *demoInMemoryDeduplicator, logge
 			return
 		}
 
-		// Step 2: Delivery-level deduplication keyed strictly on the signed
-		// webhook-id header (delivery.ID). Do NOT trust the unsigned
-		// X-HookFlow-Event-Id header for security-sensitive deduplication.
-		if deduper.MarkIfNew(delivery.ID) {
-			logger.Info("ignored duplicate webhook delivery", "delivery_id", delivery.ID)
-			writeJSON(w, http.StatusOK, map[string]string{
-				"status":      "duplicate",
-				"delivery_id": delivery.ID,
-			})
-			return
-		}
-
-		// Step 3: Decode the verified raw JSON object payload. For
-		// business-level deduplication across manual delivery retries, inspect
-		// an application-owned ID embedded inside this signed JSON payload.
+		// Step 2: Decode the verified raw JSON object payload BEFORE claiming
+		// deduplication state so malformed JSON cannot pollute deduplication.
+		// For business-level deduplication across manual delivery retries,
+		// inspect an application-owned ID embedded inside this signed payload.
 		var payload map[string]any
 		if err := json.Unmarshal(delivery.Body, &payload); err != nil || payload == nil {
 			logger.Warn("verified webhook body is not a JSON object", "delivery_id", delivery.ID)
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json_object"})
 			return
 		}
+
+		// Step 3: Delivery-level deduplication keyed strictly on the signed
+		// webhook-id header (delivery.ID). Do NOT trust the unsigned
+		// X-HookFlow-Event-Id header for security-sensitive deduplication.
+		//
+		// Claim the delivery as in-flight before running business logic and
+		// commit completion ONLY after onDelivery succeeds; any error or panic
+		// releases the claim so HookFlow's automatic retry can succeed.
+		switch deduper.Begin(delivery.ID) {
+		case dedupeDuplicate:
+			logger.Info("ignored duplicate webhook delivery", "delivery_id", delivery.ID)
+			writeJSON(w, http.StatusOK, map[string]string{
+				"status":      "duplicate",
+				"delivery_id": delivery.ID,
+			})
+			return
+		case dedupeInFlight:
+			// Return a retryable 5xx (never 200 or terminal 409) when an
+			// identical delivery is concurrently executing so HookFlow retries
+			// safely if the first attempt fails.
+			logger.Warn("concurrent webhook delivery already in progress", "delivery_id", delivery.ID)
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+				"error":       "delivery_in_progress",
+				"delivery_id": delivery.ID,
+			})
+			return
+		}
+		completed := false
+		defer func() {
+			if !completed {
+				deduper.Abort(delivery.ID)
+			}
+		}()
 
 		if onDelivery != nil {
 			if err := onDelivery(r.Context(), delivery, payload); err != nil {
@@ -220,6 +295,9 @@ func newMux(verifier *webhook.Verifier, deduper *demoInMemoryDeduplicator, logge
 				return
 			}
 		}
+
+		deduper.Complete(delivery.ID)
+		completed = true
 
 		logger.Info("accepted verified webhook delivery",
 			"delivery_id", delivery.ID,

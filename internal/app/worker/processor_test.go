@@ -38,22 +38,25 @@ const (
 var testWebhookSecret = []byte("webhook-secret-0123456789")
 
 type fakeStore struct {
-	acquire       delivery.PointerResult
-	acquireErr    error
-	prepare       delivery.HTTPPreparation
-	prepareErr    error
-	complete      delivery.CompletionResult
-	completeErr   error
-	preHTTP       delivery.PreHTTPFailureResult
-	preHTTPErr    error
-	preHTTPClaim  delivery.Claim
-	preHTTPOption delivery.PreHTTPFailureOptions
-	acquired      int
-	prepared      int
-	completed     int
-	released      int
-	expired       int
-	preHTTPCalls  int
+	acquire        delivery.PointerResult
+	acquireErr     error
+	prepare        delivery.HTTPPreparation
+	prepareErr     error
+	releaseErr     error
+	complete       delivery.CompletionResult
+	completeErr    error
+	preHTTP        delivery.PreHTTPFailureResult
+	preHTTPErr     error
+	preHTTPClaim   delivery.Claim
+	preHTTPOption  delivery.PreHTTPFailureOptions
+	acquired       int
+	prepared       int
+	completed      int
+	released       int
+	expired        int
+	preHTTPCalls   int
+	completeCtxErr error
+	releaseCtxErr  error
 	// prepareRequired records the fixed lease budget the processor demanded
 	// before any secret resolution or HTTP.
 	prepareRequired time.Duration
@@ -68,16 +71,21 @@ func (s *fakeStore) PrepareHTTP(_ context.Context, _ delivery.Claim, required ti
 	s.prepareRequired = required
 	return s.prepare, s.prepareErr
 }
-func (s *fakeStore) ReleasePointer(context.Context, delivery.Claim) (bool, error) {
+func (s *fakeStore) ReleasePointer(ctx context.Context, _ delivery.Claim) (bool, error) {
 	s.released++
+	s.releaseCtxErr = ctx.Err()
+	if s.releaseErr != nil {
+		return false, s.releaseErr
+	}
 	return true, nil
 }
 func (s *fakeStore) ExpirePointer(context.Context, delivery.Pointer) (bool, error) {
 	s.expired++
 	return true, nil
 }
-func (s *fakeStore) Complete(context.Context, delivery.Claim, delivery.Outcome, delivery.RetryDecision) (delivery.CompletionResult, error) {
+func (s *fakeStore) Complete(ctx context.Context, _ delivery.Claim, _ delivery.Outcome, _ delivery.RetryDecision) (delivery.CompletionResult, error) {
 	s.completed++
+	s.completeCtxErr = ctx.Err()
 	return s.complete, s.completeErr
 }
 func (s *fakeStore) RecordPreHTTPFailure(_ context.Context, claim delivery.Claim, options delivery.PreHTTPFailureOptions) (delivery.PreHTTPFailureResult, error) {
@@ -687,4 +695,151 @@ func TestNewRuntimeRefusesModesThatCannotConsume(t *testing.T) {
 			}
 		})
 	}
+}
+
+type countingProvider struct {
+	base    kek.Provider
+	unwraps int
+}
+
+func (p *countingProvider) Wrap(ctx context.Context, dek []byte, c kek.Context) (kek.Wrapped, error) {
+	return p.base.Wrap(ctx, dek, c)
+}
+
+func (p *countingProvider) Unwrap(ctx context.Context, w kek.Wrapped, c kek.Context) ([]byte, error) {
+	p.unwraps++
+	return p.base.Unwrap(ctx, w, c)
+}
+
+func (p *countingProvider) CurrentKID() string { return p.base.CurrentKID() }
+
+func TestProcessDisallowedKIDTerminalizesWithoutProviderUnwrap(t *testing.T) {
+	t.Parallel()
+
+	multiKeyProvider, err := kek.NewMemoryProvider("kek-2", map[string][]byte{
+		"kek-1": bytes.Repeat([]byte{0x11}, secrets.DEKSize),
+		"kek-2": bytes.Repeat([]byte{0x22}, secrets.DEKSize),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Envelope is validly wrapped under kek-2, which IS present in the provider,
+	// but the active security policy only allows kek-1 (kek-2 retired/disallowed).
+	preparation := encryptedPreparation(t, multiKeyProvider, testWebhookSecret, secrets.ProviderLocalFile)
+	counted := &countingProvider{base: multiKeyProvider}
+	store := acquiredStore(preparation)
+	store.preHTTP = delivery.PreHTTPFailureResult{Applied: true, AckEligible: true, Reason: delivery.ReasonSecretInvalid}
+	executor := &fakeExecutor{}
+	security := testSignedSecurity()
+	security.CurrentKID = "kek-1"
+	security.AllowedKIDs = []string{"kek-1"}
+
+	runtime, metrics := newTestRuntimeAndMetrics(t, testWorkerConfig(), security, counted, store, executor)
+	decision := runtime.Process(context.Background(), testHandle(t))
+	if decision.Action != disposition.ActionAck {
+		t.Fatalf("decision = %+v, want ActionAck", decision)
+	}
+	if counted.unwraps != 0 {
+		t.Fatalf("provider.Unwrap called %d times for disallowed kid, want 0", counted.unwraps)
+	}
+	if executor.calls != 0 {
+		t.Fatalf("HTTP executor called %d times for disallowed kid, want 0", executor.calls)
+	}
+	if store.preHTTPCalls != 1 || store.preHTTPOption.Reason != delivery.ReasonSecretInvalid {
+		t.Fatalf("pre-HTTP calls=%d reason=%q, want 1 / %q", store.preHTTPCalls, store.preHTTPOption.Reason, delivery.ReasonSecretInvalid)
+	}
+	if got := metricValue(t, metrics, "hookflow_worker_secret_invalid_total"); got != 1 {
+		t.Fatalf("hookflow_worker_secret_invalid_total = %d, want 1", got)
+	}
+}
+
+func TestProcessCompleteUsesBoundedSettlementContextAfterWorkExpiry(t *testing.T) {
+	t.Parallel()
+
+	store := acquiredStore(delivery.HTTPPreparation{Remaining: 30 * time.Second})
+	store.complete = delivery.CompletionResult{Applied: true, Status: "succeeded"}
+	workCtx, cancelWork := context.WithCancel(context.Background())
+	forceCtx, cancelForce := context.WithCancel(context.Background())
+	defer cancelForce()
+	work := &processorWork{cancel: cancelWork, forceCancel: cancelForce}
+	ctx := context.WithValue(workCtx, settlementForceContextKey{}, forceCtx)
+	ctx = context.WithValue(ctx, settlementWorkKey{}, work)
+
+	// Simulate the work deadline expiring right as HTTP finishes.
+	cancelWork()
+	executor := &fakeExecutor{outcome: delivery.Outcome{Kind: delivery.OutcomeSuccess}}
+	decision := newTestRuntime(t, store, executor).Process(ctx, testHandle(t))
+	if decision.Action != disposition.ActionAck || store.completed != 1 {
+		t.Fatalf("decision=%+v completed=%d, want ActionAck and Complete called once", decision, store.completed)
+	}
+	if store.completeCtxErr != nil {
+		t.Fatalf("Complete received canceled context: %v", store.completeCtxErr)
+	}
+
+	// If force-stop won, Complete must NOT be admitted and the pointer must Hold.
+	storeForced := acquiredStore(delivery.HTTPPreparation{Remaining: 30 * time.Second})
+	storeForced.complete = delivery.CompletionResult{Applied: true, Status: "succeeded"}
+	ctxForced, workForced := settlementTestContext(t)
+	workForced.forceStop()
+	decisionForced := newTestRuntime(t, storeForced, &fakeExecutor{outcome: delivery.Outcome{Kind: delivery.OutcomeSuccess}}).
+		Process(ctxForced, testHandle(t))
+	if decisionForced.Action != disposition.ActionHold || storeForced.completed != 0 {
+		t.Fatalf("forced decision=%+v completed=%d, want ActionHold and 0 Complete calls", decisionForced, storeForced.completed)
+	}
+}
+
+func TestProcessPrepareAndExecuteTransientErrorsReleaseLeaseOrHold(t *testing.T) {
+	t.Parallel()
+
+	t.Run("PrepareHTTP transient error releases lease then rejects", func(t *testing.T) {
+		t.Parallel()
+		store := acquiredStore(delivery.HTTPPreparation{})
+		store.prepareErr = errors.New("temporary database blip")
+		workCtx, cancelWork := context.WithCancel(context.Background())
+		forceCtx, cancelForce := context.WithCancel(context.Background())
+		defer cancelForce()
+		work := &processorWork{cancel: cancelWork, forceCancel: cancelForce}
+		ctx := context.WithValue(workCtx, settlementForceContextKey{}, forceCtx)
+		ctx = context.WithValue(ctx, settlementWorkKey{}, work)
+		cancelWork()
+
+		decision := newTestRuntime(t, store, &fakeExecutor{}).Process(ctx, testHandle(t))
+		if decision.Action != disposition.ActionRejectRequeue || store.released != 1 {
+			t.Fatalf("decision=%+v released=%d, want ActionRejectRequeue and 1 release", decision, store.released)
+		}
+		if store.releaseCtxErr != nil {
+			t.Fatalf("ReleasePointer received canceled context: %v", store.releaseCtxErr)
+		}
+	})
+
+	t.Run("PrepareHTTP release failure holds instead of immediate duplicate ACK", func(t *testing.T) {
+		t.Parallel()
+		for _, prepareErr := range []error{delivery.ErrInsufficientLease, errors.New("temporary database blip")} {
+			store := acquiredStore(delivery.HTTPPreparation{})
+			store.prepareErr = prepareErr
+			store.releaseErr = errors.New("database still down")
+			decision := newTestRuntime(t, store, &fakeExecutor{}).Process(context.Background(), testHandle(t))
+			if decision.Action != disposition.ActionHold || store.released != 1 {
+				t.Fatalf("prepareErr=%v: decision=%+v released=%d, want ActionHold", prepareErr, decision, store.released)
+			}
+		}
+	})
+
+	t.Run("Executor pre-send error releases lease or holds on release failure", func(t *testing.T) {
+		t.Parallel()
+		store := acquiredStore(delivery.HTTPPreparation{Remaining: 30 * time.Second})
+		decision := newTestRuntime(t, store, &fakeExecutor{err: errors.New("pre-send error")}).
+			Process(context.Background(), testHandle(t))
+		if decision.Action != disposition.ActionRejectRequeue || store.released != 1 {
+			t.Fatalf("decision=%+v released=%d, want ActionRejectRequeue", decision, store.released)
+		}
+
+		storeFail := acquiredStore(delivery.HTTPPreparation{Remaining: 30 * time.Second})
+		storeFail.releaseErr = errors.New("release failed")
+		decisionFail := newTestRuntime(t, storeFail, &fakeExecutor{err: errors.New("pre-send error")}).
+			Process(context.Background(), testHandle(t))
+		if decisionFail.Action != disposition.ActionHold || storeFail.released != 1 {
+			t.Fatalf("decision=%+v released=%d, want ActionHold", decisionFail, storeFail.released)
+		}
+	})
 }

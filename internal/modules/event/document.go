@@ -13,8 +13,8 @@ import (
 
 	"encoding/json/jsontext"
 
-	"github.com/metamin44/hookflow/internal/modules/subscription"
 	"github.com/metamin44/hookflow/internal/platform/jcs"
+	"github.com/metamin44/hookflow/internal/shared/eventtype"
 )
 
 // Envelope member names. No other top-level member is accepted.
@@ -94,7 +94,7 @@ func parseEnvelope(body []byte) (Document, error) {
 			if value.Kind() != jsontext.KindString {
 				return Document{}, TypeNotString()
 			}
-			if !subscription.ValidateEventType(value.String()) {
+			if !eventtype.Valid(value.String()) {
 				return Document{}, InvalidEventType()
 			}
 			document.EventType = value.String()

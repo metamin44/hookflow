@@ -417,3 +417,35 @@ func TestRunFailsClosedOnProviderInitialization(t *testing.T) {
 		t.Fatalf("pool=%t consumer=%t after provider failure", poolCreated, consumerCreated)
 	}
 }
+
+func TestEffectiveShutdownTimeoutDerivedFromConfig(t *testing.T) {
+	t.Parallel()
+
+	deliveryCfg, _ := testDeliveryConfig()
+	rabbitCfg, _ := testRabbitConfig()
+
+	// Default 30s lease: workBudget(20s) + forceDrain(10s) + connect(5s) + margin(5s) = 40s.
+	if got := effectiveShutdownTimeout(deliveryCfg, rabbitCfg, 0); got != 40*time.Second {
+		t.Fatalf("default 30s lease shutdown timeout = %s, want 40s", got)
+	}
+
+	// Larger 45s lease: workBudget(35s) + forceDrain(10s) + connect(5s) + margin(5s) = 55s.
+	largeLease := deliveryCfg
+	largeLease.LeaseDuration = 45 * time.Second
+	if got := effectiveShutdownTimeout(largeLease, rabbitCfg, 0); got != 55*time.Second {
+		t.Fatalf("45s lease shutdown timeout = %s, want 55s", got)
+	}
+
+	// Short lease clamps to defaultShutdownTimeout (35s).
+	shortLease := deliveryCfg
+	shortLease.LeaseDuration = 12 * time.Second
+	shortLease.ShutdownReserve = 2 * time.Second
+	if got := effectiveShutdownTimeout(shortLease, rabbitCfg, 0); got != defaultShutdownTimeout {
+		t.Fatalf("short lease shutdown timeout = %s, want %s", got, defaultShutdownTimeout)
+	}
+
+	// Explicit override always takes precedence.
+	if got := effectiveShutdownTimeout(largeLease, rabbitCfg, 250*time.Millisecond); got != 250*time.Millisecond {
+		t.Fatalf("override shutdown timeout = %s, want 250ms", got)
+	}
+}

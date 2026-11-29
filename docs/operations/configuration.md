@@ -1,6 +1,6 @@
 # Configuration reference
 
-HookFlow reads process configuration from the environment. `.env.example` contains development PostgreSQL/RabbitMQ examples and all approved Publisher, Worker, Recovery, management-API and delivery-security defaults; required connection settings still have no application default. Export `.env` before running a binary; the binaries do not load that file themselves.
+HookFlow reads process configuration from the environment. `.env.example` contains development PostgreSQL/RabbitMQ examples and all approved API, Publisher, Worker, Recovery, idempotency-sweep and delivery-security defaults; required connection settings still have no application default. Export `.env` before running a binary; the binaries do not load that file themselves.
 
 ## Loading rules
 
@@ -23,7 +23,7 @@ HookFlow reads process configuration from the environment. `.env.example` contai
 | `HOOKFLOW_DB_PORT` | None | Yes | Decimal integer `1..65535`; Compose development example is `5433`. |
 | `HOOKFLOW_DB_SSLMODE` | None | Yes | One of `disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full`. Use TLS verification in production. |
 
-`cmd/migrate` uses only these settings. API, Publisher and Worker also require them before opening a pool.
+`cmd/migrate` and `cmd/apikey` use only these PostgreSQL settings. API, Publisher and Worker also require them before opening a pool.
 
 ## API
 
@@ -35,15 +35,23 @@ HookFlow reads process configuration from the environment. `.env.example` contai
 Routes: `GET /health/live`, `GET /health/ready`, the Phase 7 ingestion route `POST /v1/events`, the
 Phase 6 management API under `/v1/organizations/{organization_id}/endpoints` (create/list, get/PATCH/DELETE,
 secret rotation, subscriptions), the Phase 8A organization subscription at
-`/v1/organizations/{organization_id}/subscription` with append-only history at `…/subscriptions`, and the Phase 9
+`/v1/organizations/{organization_id}/subscription` with append-only history at `…/subscriptions`, the Phase 9
 read-only history API at `/v1/events`, `/v1/events/{event_id}`, `/v1/deliveries`,
-`/v1/deliveries/{delivery_id}` and `/v1/deliveries/{delivery_id}/attempts`, plus the Phase 10
-`POST /v1/deliveries/{delivery_id}/retry` route. Every `/v1/` route except ingestion
-requires an API key; `POST /v1/events` requires `events:write`, organization subscription routes require
-`billing:read` or `billing:write`, the five Phase 9 read routes require `deliveries:read`, and the retry route
-requires `deliveries:retry`. Unknown routes
-return RFC 9457 `404`, wrong methods `405` with `Allow`.
+`/v1/deliveries/{delivery_id}` and `/v1/deliveries/{delivery_id}/attempts`, the Phase 10
+`POST /v1/deliveries/{delivery_id}/retry` route, and the Phase 11 read-only operational observability routes at
+`/v1/organizations/{organization_id}/operations/overview` and
+`/v1/organizations/{organization_id}/operations/endpoints`. Every `/v1/` route requires an API key:
+`POST /v1/events` requires `events:write`, endpoint/subscription routes require `endpoints:read`,
+`endpoints:write`, or `endpoints:secrets:rotate`, organization subscription routes require
+`billing:read` or `billing:write`, the five Phase 9 read routes require `deliveries:read`, the retry route
+requires `deliveries:retry`, and the two Phase 11 operational routes require `operations:read`. Unknown routes
+return RFC 9457 `404`, wrong methods `405` with `Allow`. All `/v1/` `GET` routes also answer `HEAD` requests via
+Go's `http.ServeMux` (returning headers without a response body), whereas `/health/live`, `/health/ready`, and
+`/metrics` accept `GET` only and return `405` (`Allow: GET`) for `HEAD`.
 Readiness pings PostgreSQL; it does not imply RabbitMQ or delivery readiness.
+
+API server transport and shutdown defaults (compiled constants): `ReadHeaderTimeout=5s`, `ReadTimeout=15s`,
+`WriteTimeout=30s`, `IdleTimeout=60s`, `MaxHeaderBytes=1 MiB`, and graceful shutdown timeout `15s`.
 
 `cmd/api` also loads the delivery-security block below because secret rotation wraps envelopes with the same KEK
 provider, and it fails startup when that block is missing or contradictory.
@@ -177,7 +185,7 @@ Cross-field invariants:
 
 - `PREFETCH == CONCURRENCY`.
 - `POOL_SIZE >= CONCURRENCY`.
-- `LEASE_DURATION > HTTP_DEADLINE + HANDSHAKE_BUDGET + POST_PROCESS_BUDGET + SHUTDOWN_RESERVE + SECRET_RESOLUTION_BUDGET` (default `30s > 10s + 2s + 3s + 10s + 2s = 27s`). This five-component sum is the minimum remaining lease required before secret resolution and HTTP; the post-resolution executor check remains the four-component `25s` sum, preserving the approved 3-second slack and no-HTTP-if-insufficient-lease behavior.
+- `LEASE_DURATION > HTTP_DEADLINE + HANDSHAKE_BUDGET + POST_PROCESS_BUDGET + SHUTDOWN_RESERVE + SECRET_RESOLUTION_BUDGET` (default `30s > 10s + 2s + 3s + 10s + 2s = 27s`). This five-component sum is the minimum remaining lease required before secret resolution and HTTP; the post-resolution executor check remains the four-component `25s` sum, preserving the approved 3-second slack and no-HTTP-if-insufficient-lease behavior. The Worker dynamically derives its shutdown timeout from `(LEASE_DURATION - SHUTDOWN_RESERVE) + min(workBudget, 10s) + HOOKFLOW_RABBITMQ_CONNECT_TIMEOUT + 5s` (minimum `35s`; `40s` at defaults).
 - QoS uses `global=false`. RabbitMQ 4.3.8/4.4.1 accepted `global=true` but behaved per-consumer/ignored the global setting; HookFlow does not rely on global QoS.
 - Retry ladder bases are `10s`, `30s`, `2m`, `5m`, `15m`, `1h`, `4h`, `12h`, with deterministic jitter from half the base through the base. A valid `429 Retry-After` overrides the ladder, capped at one hour and then by the configured horizon.
 - A nonempty `secret_encrypted` value never reaches HTTP unless it decrypts under an allowlisted KEK and kid. A decrypt failure is persisted with fresh database time, fence/expiry checks and pacing; it creates no delivery-attempt row, does not increment `attempt_count` and never falls back to unsigned. Empty-secret snapshots execute unsigned HTTP only when `HOOKFLOW_DEPLOYMENT_MODE=development` **and** `HOOKFLOW_ALLOW_UNSIGNED_DELIVERY=true`; otherwise they are dispositioned without HTTP. Signed requests carry `webhook-id`, `webhook-timestamp` and `webhook-signature` (`v1`, HMAC-SHA256 over `id.timestamp.body`).
@@ -205,7 +213,7 @@ These values are non-secret selectors and paths; the keyring file itself holds K
 | `HOOKFLOW_SECRET_PROVIDER` | None | Yes | Implemented provider selector; `file` is the only value in this build and must appear in the provider allowlist. |
 | `HOOKFLOW_SECRET_KEYRING_PATH` | None | Yes | Absolute native path to the local keyring, created by `scripts/dev-keyring.sh ensure`. Missing, unreadable or malformed keyrings fail startup. |
 | `HOOKFLOW_SECRET_CURRENT_KID` | None | Yes | Kid used for new wraps; must be in `HOOKFLOW_SECRET_ALLOWED_KIDS`. |
-| `HOOKFLOW_SECRET_ALLOWED_KIDS` | None | Yes | Comma-separated kid allowlist; empty or blank entries are invalid. Old kids stay allowed while their envelopes exist. |
+| `HOOKFLOW_SECRET_ALLOWED_KIDS` | None | Yes | Comma-separated kid allowlist; empty or blank segments are invalid. Enforced both when loading the local keyring (non-allowlisted KEKs are zeroized and excluded) and at runtime unwrap before provider I/O (disallowed kids terminalize with `secret_invalid` without HTTP). Old kids must stay allowlisted while their envelopes exist. |
 | `HOOKFLOW_SECRET_ALLOWED_PROVIDERS` | None | Yes | Comma-separated provider allowlist; every entry must be implemented, and it must contain the selected provider. |
 
 Startup fails closed when the mode is absent or unknown, when unsigned delivery is requested outside development, when the provider is unimplemented or not allowlisted, or when the keyring path, current kid or allowlists are empty or contradictory. No KEK material is read from environment variables.
@@ -272,7 +280,7 @@ Argon2id PHC verifier, so a lost token must be revoked and replaced. Send it as 
 
 | Scope | Grants |
 | --- | --- |
-| `events:write` | `POST /v1/events` ingestion for the key's own organization. Granted by default when `-scopes` is empty; a key with no explicit scopes is ingestion-only. |
+| `events:write` | `POST /v1/events` ingestion for the key's own organization. Granted by default when `-scopes` is omitted at creation (or when a persisted scope array is empty); a key created without `-scopes` is ingestion-only. |
 | `endpoints:read` | List/get endpoints and subscriptions. |
 | `endpoints:write` | Endpoint create/list/get/patch/delete and subscription create/reactivate/deactivate; implies `endpoints:read`. It does **not** grant secret rotation. |
 | `endpoints:secrets:rotate` | `POST …/secret/rotate` only; it does not imply metadata read/write or any other write. |
@@ -282,17 +290,19 @@ Argon2id PHC verifier, so a lost token must be revoked and replaced. Send it as 
 | `deliveries:retry` | `POST /v1/deliveries/{delivery_id}/retry` only, for the key's own organization. Independent of `deliveries:read`; it grants no history visibility, no endpoint write and no ingestion. |
 | `operations:read` | `GET /v1/organizations/{organization_id}/operations/overview` and `GET /v1/organizations/{organization_id}/operations/endpoints` only, for the key's own organization. Independent of `deliveries:read` and every other scope; it grants no history, endpoint, billing, retry or ingestion access and returns only derived aggregates. |
 
-Unknown or wildcard scope strings are ignored. A key is valid until revoked or `expires_at`.
+Explicit empty (`-scopes ""`), blank, unknown, or wildcard scope strings are rejected fail-closed at key creation. When reading a persisted key row whose scope array is non-empty and contains only unrecognized entries, authentication grants zero privileges (`403 insufficient_scope`). A key is valid until revoked or `expires_at`.
 
 Organization policy (all tenant writes are denied for archived organizations):
 
 - **Suspended:** allowed — reads, secret rotation, `name`/`description` updates, pausing, endpoint soft-delete,
   subscription deactivation, organization-subscription cancellation, and API-key revocation. Denied
-  (`403 organization_suspended`) — endpoint creation, `url`/`http_headers` changes, activation, subscription
-  create/reactivate, organization-subscription create/replace, and API-key creation.
+  (`403 organization_suspended`) — `POST /v1/events` ingestion, `POST /v1/deliveries/{delivery_id}/retry`,
+  endpoint creation, `url`/`http_headers` changes, activation, subscription create/reactivate,
+  organization-subscription create/replace, and API-key creation.
 - **Archived:** allowed — reads under the existing policy. Denied (`403 organization_archived`) — every tenant
-  management write, including endpoint changes and soft-delete, subscription create/reactivate/deactivate,
-  organization-subscription create/replace/cancellation, secret rotation, and API-key creation/revocation.
+  write, including `POST /v1/events` ingestion, `POST /v1/deliveries/{delivery_id}/retry`, endpoint changes and
+  soft-delete, subscription create/reactivate/deactivate, organization-subscription create/replace/cancellation,
+  secret rotation, and API-key creation/revocation.
 
 Cross-organization paths return `404`.
 

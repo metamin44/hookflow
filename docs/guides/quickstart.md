@@ -63,7 +63,7 @@ export HOOKFLOW_ORG_ID="019372a0-4c6a-7000-8000-000000000001"
 
 docker compose exec -T postgres psql \
   -U "${HOOKFLOW_DB_USER:-hookflow}" \
-  -d "${HOOKFLOW_DB_NAME:-hookflow}" \
+  -d "${HOOKFLOW_DB_NAME:-hookflow_dev}" \
   -c "INSERT INTO organizations (id, name, status) VALUES ('${HOOKFLOW_ORG_ID}', 'Local Dev Org', 'active') ON CONFLICT (id) DO NOTHING;"
 ```
 
@@ -71,7 +71,7 @@ docker compose exec -T postgres psql \
 
 ## 5. Create Scoped API Keys
 
-Use `cmd/apikey create` to mint an organization-scoped API key. HookFlow enforces nine explicit scopes (`events:write`, `endpoints:read`, `endpoints:write`, `endpoints:secrets:rotate`, `billing:read`, `billing:write`, `deliveries:read`, `deliveries:retry`, `operations:read`). Note that `deliveries:read`, `deliveries:retry`, `endpoints:secrets:rotate`, and `operations:read` are **independent** scopes.
+Use `cmd/apikey create` to mint an organization-scoped API key. HookFlow enforces nine explicit scopes (`events:write`, `endpoints:read`, `endpoints:write`, `endpoints:secrets:rotate`, `billing:read`, `billing:write`, `deliveries:read`, `deliveries:retry`, `operations:read`). Note that `deliveries:read`, `deliveries:retry`, `endpoints:secrets:rotate`, and `operations:read` are **independent** scopes. Omitting `-scopes` defaults to `events:write`; explicit empty, blank, unknown, or wildcard `-scopes` values are rejected.
 
 For local testing, create a key with the scopes exercised in this walkthrough (in real environments, issue separate least-privilege keys per service):
 

@@ -1,6 +1,6 @@
 # HookFlow
 
-HookFlow is a transactional-outbox webhook delivery system. Bundle 1 implements the PostgreSQL/RabbitMQ dispatch path: an application-managed AMQP connection, bounded Publisher, exact-pointer Worker, fixed-lease HTTP execution, and worker-hosted Recovery. Phase 6 adds the authenticated endpoint-management API, API-key authentication, secret rotation and subscription management on top of the existing schema. Phase 7 adds the authenticated `POST /v1/events` ingestion path (claim-first idempotency, fan-out and outbox in one transaction), a fixed 1 MiB request-body cap, and the OD-4 destination policy that blocks SSRF targets at create/PATCH and again on every delivery attempt. Phase 9 adds the authenticated, read-only delivery-history API (`GET /v1/events`, `GET /v1/events/{event_id}`, `GET /v1/deliveries`, `GET /v1/deliveries/{delivery_id}`, `GET /v1/deliveries/{delivery_id}/attempts`) behind an independent `deliveries:read` scope, with opaque keyset pagination and bounded sanitized diagnostics. Phase 10 adds `POST /v1/deliveries/{delivery_id}/retry`, which creates a new parent-linked Delivery generation from a terminal failed source without mutating the source Event, Delivery or Attempts, using a fresh snapshot of the current eligible Endpoint and the independent `deliveries:retry` scope. Phase 11 adds the read-only operational-observability API (`GET /v1/organizations/{organization_id}/operations/overview` and `…/operations/endpoints`) behind an independent `operations:read` scope; it derives exact aggregate delivery, latency, retry and per-endpoint indicators from persisted state over closed 1 h, 24 h, 7 d or 30 d windows without adding a migration or write path.
+HookFlow is a transactional-outbox webhook delivery system. Bundle 1 implements the PostgreSQL/RabbitMQ dispatch path: an application-managed AMQP connection, bounded Publisher, exact-pointer Worker, fixed-lease HTTP execution, and worker-hosted Recovery. Phase 6 adds the authenticated endpoint-management API, API-key authentication, secret rotation and subscription management on top of the existing schema. Phase 7 adds the authenticated `POST /v1/events` ingestion path (claim-first idempotency, fan-out and outbox in one transaction), a fixed 1 MiB request-body cap, and the OD-4 destination policy that blocks SSRF targets at create/PATCH and again on every delivery attempt. Phase 8A adds the organization-level subscription lifecycle (`GET`/`PUT`/`DELETE /v1/organizations/{organization_id}/subscription` and `…/subscriptions`) and CI security hardening. Phase 9 adds the authenticated, read-only delivery-history API (`GET /v1/events`, `GET /v1/events/{event_id}`, `GET /v1/deliveries`, `GET /v1/deliveries/{delivery_id}`, `GET /v1/deliveries/{delivery_id}/attempts`) behind an independent `deliveries:read` scope, with opaque keyset pagination and bounded sanitized diagnostics. Phase 10 adds `POST /v1/deliveries/{delivery_id}/retry`, which creates a new parent-linked Delivery generation from a terminal failed source without mutating the source Event, Delivery or Attempts, using a fresh snapshot of the current eligible Endpoint and the independent `deliveries:retry` scope. Phase 11 adds the read-only operational-observability API (`GET /v1/organizations/{organization_id}/operations/overview` and `…/operations/endpoints`) behind an independent `operations:read` scope; it derives exact aggregate delivery, latency, retry and per-endpoint indicators from persisted state over closed 1 h, 24 h, 7 d or 30 d windows without adding a migration or write path. Phase 12 adds the official standalone zero-dependency Go SDK (`sdk/go`), OpenAPI 3.1.0 specification (`api/openapi.yaml`), webhook signature verification guide, runnable Go webhook receiver example (`examples/webhook-receiver`), and end-to-end developer Quickstart.
 
 **Current scope:** dispatch, ingestion, management, organization subscription lifecycle, delivery history/visibility, manual delivery retry, operational observability, developer experience (Go SDK, OpenAPI 3.1.0 spec, verification guide, receiver example, Quickstart), and development security. Production activation is not implemented. The API serves health, `POST /v1/events`, the `/v1` management routes, the five Phase 9 read routes, the Phase 10 `POST /v1/deliveries/{delivery_id}/retry` route and the two Phase 11 operations read routes; endpoint-secret readback and organization CRUD are not exposed. Phase 8A exposes an organization-level subscription/billing lifecycle (plan, status, period, trial and cancellation) without prices, invoices, quotas, entitlements or a payment provider. Development builds implement envelope encryption/decryption under a local file KEK and Standard Webhooks v1 signing for the Worker; `HOOKFLOW_DEPLOYMENT_MODE=production` fails closed because no production KEK provider exists. Empty-secret snapshots send unsigned HTTP only with the development-only `HOOKFLOW_ALLOW_UNSIGNED_DELIVERY=true` opt-in; otherwise they are dispositioned without HTTP. Network-level egress restriction, rate limiting, production KMS/Vault custody and production readiness remain outstanding; CI security automation is defined in `.github/workflows`, and nightly execution is not yet verified on GitHub. See `docs/operations/runbook.md`.
 
@@ -40,14 +40,14 @@ Edit `.env` and replace every placeholder. Confirm the RabbitMQ service/process 
 
 ```dotenv
 HOOKFLOW_RABBITMQ_USER=hookflow
-HOOKFLOW_RABBITMQ_PASSWORD=replace-with-a-random-local-password
+HOOKFLOW_RABBITMQ_PASSWORD=replace-with-a-different-random-local-password
 HOOKFLOW_RABBITMQ_AMQP_PORT=5673
 HOOKFLOW_RABBITMQ_MANAGEMENT_PORT=15673
-HOOKFLOW_RABBITMQ_URI=amqp://hookflow:replace-with-a-random-local-password@127.0.0.1:5673/%2F
+HOOKFLOW_RABBITMQ_URI=amqp://hookflow:replace-with-a-different-random-local-password@127.0.0.1:5673/
 HOOKFLOW_RABBITMQ_MANAGEMENT_URL=http://127.0.0.1:15673
 ```
 
-The user/password variables configure the local `rabbitmq` service; the URI/URL configure HookFlow processes and must contain the same credentials and ports. `%2F` denotes the default `/` vhost. `.env.example` includes every approved runtime default. Never commit `.env`, print credential-bearing URIs or publish `docker compose config` output.
+The user/password variables configure the local `rabbitmq` service; the URI/URL configure HookFlow processes and must contain the same credentials and ports. A trailing `/` (or `/%2F`) denotes the default `/` vhost. `.env.example` includes every approved runtime default. Never commit `.env`, print credential-bearing URIs or publish `docker compose config` output.
 
 The API and Worker also require the delivery-security block. Generate the development file KEK keyring once; it is created outside the repository with restricted permissions and is never overwritten:
 
@@ -86,7 +86,7 @@ go run ./cmd/outbox-publisher
 go run ./cmd/worker
 ```
 
-- API: `HOOKFLOW_API_ADDR`, default `:8080`; serves `GET /health/live`, `GET /health/ready` and the authenticated `/v1` management routes.
+- API: `HOOKFLOW_API_ADDR`, default `:8080`; serves `GET /health/live`, `GET /health/ready`, `POST /v1/events`, endpoint/subscription management, organization subscriptions, read-only history, manual delivery retry, and operational observability routes.
 - Publisher: validates topology/policy, claims pending outbox rows, publishes identifiers-only messages with mandatory confirms, and applies T1/T2/T3 fencing.
 - Worker: consumes exact dispatch pointers, runs Recovery and the idempotency sweep, decrypts allowlisted endpoint secrets and signs the HTTP request; only empty-secret snapshots with the development unsigned gate enabled skip signing.
 
@@ -146,7 +146,14 @@ go build ./...
 go test ./... -count=1
 go mod verify
 go mod tidy -diff
+go test -count=1 ./test/contract/...
+(cd sdk/go && go vet ./... && go test -count=1 ./... && go mod verify)
+(cd examples/webhook-receiver && go vet ./... && go test -count=1 ./... && go build .)
+go test -tags=v8conf -count=1 ./internal/platform/jcs/...
+vacuum lint --fail-severity warn api/openapi.yaml
 golangci-lint run --config .golangci-security.yml ./...
+(cd sdk/go && golangci-lint run --config ../../.golangci-security.yml ./...)
+(cd examples/webhook-receiver && golangci-lint run --config ../../.golangci-security.yml ./...)
 govulncheck -show=verbose ./...
 gitleaks git --config .gitleaks.toml --redact=100 .
 zizmor --offline --persona=pedantic --strict-collection .github/workflows
@@ -165,7 +172,7 @@ CGO_ENABLED=1 go test -race -tags=integration ./... -count=1 -p 1
 go test -run='^$' -fuzz='^FuzzDecode$' -fuzztime=45s ./internal/platform/secrets
 ```
 
-CI defines the same integration suite against pinned PostgreSQL 18 and RabbitMQ 4.4.1 (with `-race`) and 4.3.8 service containers, fails if any required test is skipped, includes a down-14/up migration proof, runs bounded fuzzing for both `FuzzCanonicalize` (60s) and `FuzzDecode` (45s), and enforces blocking security gates (`security-lint`, `gitleaks`, `zizmor`, `trivy`, `shellcheck`, and pinned `govulncheck` v1.10.0) separately from advisory complexity/style lint. See [SECURITY.md](SECURITY.md) and [docs/operations/runbook.md](docs/operations/runbook.md) §9 for security policy, tool pins, false-positive handling, and Renovate update governance. Hosted runs `45826121102` (push) and `45826131425` (pull request) passed for merged SHA `1128f1042e3d951265aa7a8479b2d42c19a7975d`; PR #1 merged as `2fa7eae66e3835c455bba6e4ca325ddae21e342e`. `.github/workflows/nightly.yml` reuses the CI matrix daily at 02:17 UTC and by manual dispatch via `$/` self-repository syntax; hosted execution of the hardened CI and nightly workflows remains pending until pushed/merged on GitHub.
+CI defines the same integration suite against pinned PostgreSQL 18 and RabbitMQ 4.4.1 (with `-race`) and 4.3.8 service containers, fails if any required test is skipped, includes a down-14/up migration proof, runs `openapi` (`vacuum` + `./test/contract/...`), validates the standalone `sdk/go` and `examples/webhook-receiver` modules, runs bounded fuzzing for both `FuzzCanonicalize` (60s) and `FuzzDecode` (45s), and enforces blocking security gates (`security-lint` including per-module `depguard` isolation, `gitleaks`, `zizmor`, `trivy`, `shellcheck`, and pinned `govulncheck` v1.10.0) separately from advisory complexity/style lint. See [SECURITY.md](SECURITY.md) and [docs/operations/runbook.md](docs/operations/runbook.md) §9 for security policy, tool pins, false-positive handling, and Renovate update governance. `.github/workflows/nightly.yml` reuses the CI matrix daily at 02:17 UTC and by manual dispatch via `$/` self-repository syntax.
 
 Local execution evidence (2026-11-24, Phase 6 and Phase 6.1): Go 1.27.4 build/vet and unit tests passed (25/25 test-bearing packages, 29 total); PostgreSQL 18.7 plus RabbitMQ 4.4.1 and 4.3.8 integration passed (28/28 test-bearing packages, 0 failures, 2 Windows-only POSIX-permission skips); Linux CGO race tests passed for the whole module (27/27 test-bearing packages, no data races). The management suite has 23 top-level tests (12 Phase 6 + 11 Phase 6.1). `go mod verify` passed and `go mod tidy -diff` was empty. golangci-lint v2.15.0 ran in Phase 6 as a tool and reported 17 advisory findings (13 pre-existing cyclomatic/cognitive-complexity findings, one `PatchEndpoint` cognitive-complexity finding, and 3 pre-existing `gosec` integer-conversion findings); lint cleanliness is not claimed and lint was not rerun in Phase 6.1. No new migration, local schema rollback or container recreation was needed or performed. See the dated architecture evidence and operations runbook for the remaining nightly-CI and production gates.
 

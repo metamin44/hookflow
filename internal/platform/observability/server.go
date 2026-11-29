@@ -7,18 +7,32 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 )
 
 // Server exposes process-local metrics. It has no entity-ID labels.
 type Server struct {
-	http *http.Server
-	ln   net.Listener
+	http      *http.Server
+	ln        net.Listener
+	done      chan struct{}
+	watchDone chan struct{}
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // StartServer binds and serves metrics. A bind failure is returned rather than
 // silently disabling observability.
 func StartServer(ctx context.Context, address string, metrics *Metrics, logger *slog.Logger) (*Server, error) {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if metrics == nil {
+		metrics = New()
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", address)
 	if err != nil {
 		return nil, fmt.Errorf("listen metrics: %w", err)
@@ -31,7 +45,12 @@ func StartServer(ctx context.Context, address string, metrics *Metrics, logger *
 		Handler: metrics.Handler(), ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second,
 	}
-	result := &Server{http: server, ln: listener}
+	result := &Server{
+		http:      server,
+		ln:        listener,
+		done:      make(chan struct{}),
+		watchDone: make(chan struct{}),
+	}
 	go func() {
 		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("metrics server failed", "error_class", "internal")
@@ -39,10 +58,14 @@ func StartServer(ctx context.Context, address string, metrics *Metrics, logger *
 	}()
 	// #nosec G118 -- shutdown must use a fresh bounded context after the parent run context is canceled.
 	go func() {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = server.Shutdown(shutdownCtx)
+		defer close(result.watchDone)
+		select {
+		case <-ctx.Done():
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = result.Close(shutdownCtx)
+		case <-result.done:
+		}
 	}()
 	logger.Info("metrics server listening", "addr", listener.Addr().String())
 	return result, nil
@@ -56,10 +79,18 @@ func (s *Server) Addr() string {
 	return s.ln.Addr().String()
 }
 
-// Close gracefully stops the metrics listener.
+// Close gracefully stops the metrics listener and releases the context-watcher
+// goroutine even when called before the startup context is canceled.
 func (s *Server) Close(ctx context.Context) error {
 	if s == nil {
 		return nil
 	}
-	return s.http.Shutdown(ctx)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.closeOnce.Do(func() {
+		close(s.done)
+		s.closeErr = s.http.Shutdown(ctx)
+	})
+	return s.closeErr
 }

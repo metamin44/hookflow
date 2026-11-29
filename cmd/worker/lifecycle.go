@@ -26,7 +26,28 @@ import (
 const (
 	startupTimeout         = 15 * time.Second
 	defaultShutdownTimeout = 35 * time.Second
+	maxForceDrainBudget    = 10 * time.Second
+	shutdownSafetyMargin   = 5 * time.Second
 )
+
+// effectiveShutdownTimeout computes the worker shutdown deadline from the
+// configured lease, shutdown reserve, and broker connect timeout so that
+// workBudget + forceDrain + closeBudget fits with margin even for larger leases.
+func effectiveShutdownTimeout(deliveryCfg config.DeliveryWorker, rabbitCfg config.RabbitMQ, override time.Duration) time.Duration {
+	if override > 0 {
+		return override
+	}
+	workBudget := deliveryCfg.LeaseDuration - deliveryCfg.ShutdownReserve
+	if workBudget < 0 {
+		workBudget = 0
+	}
+	forceDrain := min(workBudget, maxForceDrainBudget)
+	computed := workBudget + forceDrain + rabbitCfg.ConnectTimeout + shutdownSafetyMargin
+	if computed < defaultShutdownTimeout {
+		return defaultShutdownTimeout
+	}
+	return computed
+}
 
 type pool interface {
 	Ping(context.Context) error
@@ -77,7 +98,7 @@ func defaultDependencies() dependencies {
 			return database.NewPoolWithSize(ctx, cfg, size)
 		},
 		newProvider: func(security config.DeliverySecurity) (kek.Provider, error) {
-			provider, err := kek.NewFileProvider(security.KeyringPath, security.CurrentKID, kek.FileOptions{})
+			provider, err := kek.NewFileProvider(security.KeyringPath, security.CurrentKID, kek.FileOptions{AllowedKIDs: security.AllowedKIDs})
 			if err != nil {
 				return nil, err
 			}
@@ -143,7 +164,7 @@ func defaultDependencies() dependencies {
 		startMetrics: func(ctx context.Context, address string, metrics *observability.Metrics, logger *slog.Logger) (metricsServer, error) {
 			return observability.StartServer(ctx, address, metrics, logger)
 		},
-		logOutput: os.Stdout, shutdownTimeout: defaultShutdownTimeout,
+		logOutput: os.Stdout,
 	}
 }
 
@@ -293,10 +314,7 @@ func run(ctx context.Context, deps dependencies) (runErr error) {
 	if err != nil {
 		return fmt.Errorf("initialize PostgreSQL: %w", err)
 	}
-	timeout := deps.shutdownTimeout
-	if timeout <= 0 {
-		timeout = defaultShutdownTimeout
-	}
+	timeout := effectiveShutdownTimeout(startup.deliveryCfg, startup.rabbitCfg, deps.shutdownTimeout)
 	var shutdownCtx context.Context
 	var cancelShutdown context.CancelFunc
 	var metricsHandle metricsServer

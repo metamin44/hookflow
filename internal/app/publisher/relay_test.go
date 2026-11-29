@@ -15,12 +15,14 @@ import (
 )
 
 type fakeStore struct {
-	claims     []outbox.Claim
-	claimErr   error
-	published  []string
-	failed     []string
-	markErr    error
-	reapResult outbox.ReapResult
+	claims         []outbox.Claim
+	claimErr       error
+	published      []string
+	failed         []string
+	released       []string
+	releaseCtxErrs []error
+	markErr        error
+	reapResult     outbox.ReapResult
 }
 
 func (s *fakeStore) Claim(context.Context, outbox.ClaimOptions) ([]outbox.Claim, error) {
@@ -34,6 +36,11 @@ func (s *fakeStore) MarkFailed(_ context.Context, failure outbox.Failure) (outbo
 	s.failed = append(s.failed, failure.Claim.MessageID)
 	return outbox.FailureResult{Applied: true}, nil
 }
+func (s *fakeStore) ReleaseUnpublished(ctx context.Context, claim outbox.Claim) (bool, error) {
+	s.released = append(s.released, claim.MessageID)
+	s.releaseCtxErrs = append(s.releaseCtxErrs, ctx.Err())
+	return true, nil
+}
 func (s *fakeStore) ReapExpired(context.Context, outbox.ReapOptions) (outbox.ReapResult, error) {
 	return s.reapResult, nil
 }
@@ -43,11 +50,15 @@ type fakeBroker struct {
 	err       error
 	published []string
 	ensureErr error
+	onPublish func(outbox.Claim) (PublishResult, error)
 }
 
 func (b *fakeBroker) Ensure(context.Context) error { return b.ensureErr }
 func (b *fakeBroker) Publish(_ context.Context, claim outbox.Claim) (PublishResult, error) {
 	b.published = append(b.published, claim.MessageID)
+	if b.onPublish != nil {
+		return b.onPublish(claim)
+	}
 	return b.result, b.err
 }
 func (b *fakeBroker) Close() {}
@@ -176,5 +187,77 @@ func TestDecisionRejectsDuplicatesAndNegativeConfirm(t *testing.T) {
 	}
 	if err := decision.observeReturn(amqpReturn(decision.messageID)); err == nil || !strings.Contains(err.Error(), "duplicate") {
 		t.Fatalf("duplicate return error=%v", err)
+	}
+}
+
+func TestTickShutdownReleasesUnpublishedWithUncanceledContext(t *testing.T) {
+	c1 := testClaim("44444444-4444-4444-8444-444444444441", 1)
+	c2 := testClaim("44444444-4444-4444-8444-444444444442", 1)
+	c3 := testClaim("44444444-4444-4444-8444-444444444443", 1)
+	store := &fakeStore{claims: []outbox.Claim{c1, c2, c3}}
+	ctx, cancel := context.WithCancel(context.Background())
+	broker := &fakeBroker{
+		onPublish: func(claim outbox.Claim) (PublishResult, error) {
+			cancel() // Request shutdown right after first message publishes.
+			return ResultConfirmed, nil
+		},
+	}
+	relay := testRelay(t, store, broker)
+	relay.tick(ctx)
+
+	if len(store.published) != 1 || store.published[0] != c1.MessageID {
+		t.Fatalf("published = %v, want [%s]", store.published, c1.MessageID)
+	}
+	if len(store.failed) != 0 {
+		t.Fatalf("failed = %v, want none (untouched claims must not burn attempts)", store.failed)
+	}
+	if len(store.released) != 2 || store.released[0] != c2.MessageID || store.released[1] != c3.MessageID {
+		t.Fatalf("released = %v, want [%s %s]", store.released, c2.MessageID, c3.MessageID)
+	}
+	for i, ctxErr := range store.releaseCtxErrs {
+		if ctxErr != nil {
+			t.Fatalf("ReleaseUnpublished[%d] received canceled context: %v", i, ctxErr)
+		}
+	}
+}
+
+func TestTickPublishFailureFailsCurrentAndReleasesUntouchedTail(t *testing.T) {
+	c1 := testClaim("44444444-4444-4444-8444-444444444441", 1)
+	c2 := testClaim("44444444-4444-4444-8444-444444444442", 1)
+	c3 := testClaim("44444444-4444-4444-8444-444444444443", 1)
+	store := &fakeStore{claims: []outbox.Claim{c1, c2, c3}}
+	broker := &fakeBroker{result: ResultUnknown, err: errors.New("broker blip")}
+	relay := testRelay(t, store, broker)
+	_, unknown := relay.tick(context.Background())
+
+	if !unknown {
+		t.Fatal("unknown = false, want true")
+	}
+	if len(store.failed) != 1 || store.failed[0] != c1.MessageID {
+		t.Fatalf("failed = %v, want only failing claim [%s]", store.failed, c1.MessageID)
+	}
+	if len(store.released) != 2 || store.released[0] != c2.MessageID || store.released[1] != c3.MessageID {
+		t.Fatalf("released = %v, want untouched tail [%s %s]", store.released, c2.MessageID, c3.MessageID)
+	}
+}
+
+func TestTickStopsBeforePublishingExpiredLease(t *testing.T) {
+	now := time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC)
+	c1 := testClaim("44444444-4444-4444-8444-444444444441", 1)
+	c1.LeaseExpiresAt = now.Add(2 * time.Second) // Less than ConfirmTimeout (5s).
+	c2 := testClaim("44444444-4444-4444-8444-444444444442", 1)
+	c2.LeaseExpiresAt = now.Add(2 * time.Second)
+	store := &fakeStore{claims: []outbox.Claim{c1, c2}}
+	broker := &fakeBroker{result: ResultConfirmed}
+	relay := testRelay(t, store, broker)
+	relay.now = func() time.Time { return now }
+
+	relay.tick(context.Background())
+
+	if len(broker.published) != 0 {
+		t.Fatalf("broker published %v despite expiring lease, want 0", broker.published)
+	}
+	if len(store.released) != 2 {
+		t.Fatalf("released = %v, want 2 untouched claims released", store.released)
 	}
 }

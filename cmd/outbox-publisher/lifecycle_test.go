@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -101,4 +102,92 @@ func TestRunReturnsRelayError(t *testing.T) {
 	if err := run(context.Background(), deps); err == nil {
 		t.Fatal("run succeeded despite relay error")
 	}
+}
+
+func TestRunUnexpectedNilRelayExitReturnsError(t *testing.T) {
+	deps, db, relay := testDependencies(t)
+	relay.run = func(context.Context) error { return nil }
+	err := run(context.Background(), deps)
+	if err == nil || !strings.Contains(err.Error(), "stopped unexpectedly") {
+		t.Fatalf("run() error = %v, want unexpected-stop error", err)
+	}
+	if db.closed != 1 || relay.closed != 1 {
+		t.Fatalf("closed db=%d relay=%d, want 1/1 after clean return", db.closed, relay.closed)
+	}
+}
+
+func TestRunShutdownTimeoutLeavesPoolAndRelayOpen(t *testing.T) {
+	deps, db, relay := testDependencies(t)
+	release := make(chan struct{})
+	returned := make(chan struct{})
+	relay.run = func(context.Context) error {
+		defer close(returned)
+		<-release
+		return nil
+	}
+	deps.shutdownTimeout = 30 * time.Millisecond
+	started := make(chan struct{})
+	deps.onStarted = func() { close(started) }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- run(ctx, deps) }()
+	<-started
+	cancel()
+
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "timed out") || !strings.Contains(err.Error(), "pool left open") {
+			t.Fatalf("error = %v, want timeout + pool-left-open safety diagnostic", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("shutdown timeout did not return")
+	}
+	if db.closed != 0 || relay.closed != 0 {
+		t.Fatalf("closed db=%d relay=%d while relay was still active, want 0/0", db.closed, relay.closed)
+	}
+	close(release)
+	<-returned
+}
+
+type blockingClosePool struct {
+	fakePool
+	started  chan struct{}
+	release  chan struct{}
+	finished chan struct{}
+}
+
+func (p *blockingClosePool) Close() {
+	close(p.started)
+	<-p.release
+	p.fakePool.Close()
+	close(p.finished)
+}
+
+func TestRunPoolCleanupCannotBypassShutdownDeadline(t *testing.T) {
+	deps, _, _ := testDependencies(t)
+	db := &blockingClosePool{started: make(chan struct{}), release: make(chan struct{}), finished: make(chan struct{})}
+	deps.newPool = func(context.Context, config.Database) (pool, error) { return db, nil }
+	deps.shutdownTimeout = 50 * time.Millisecond
+	started := make(chan struct{})
+	deps.onStarted = func() { close(started) }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- run(ctx, deps) }()
+	<-started
+	cancel()
+	<-db.started
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "pool cleanup exceeded") {
+			t.Fatalf("error = %v, want pool cleanup timeout", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("pool cleanup bypassed shutdown deadline")
+	}
+	close(db.release)
+	<-db.finished
 }

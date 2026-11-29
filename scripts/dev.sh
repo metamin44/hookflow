@@ -16,4 +16,4 @@ for name in HOOKFLOW_DB_PASSWORD HOOKFLOW_RABBITMQ_USER HOOKFLOW_RABBITMQ_PASSWO
 done
 
 docker compose --project-directory "$ROOT" -f "$ROOT/compose.yaml" up -d --wait postgres rabbitmq
-printf 'PostgreSQL and RabbitMQ are healthy. Run scripts/migrate.sh up explicitly before starting runtimes.\n'
+printf 'PostgreSQL and RabbitMQ are healthy. Run "go run ./cmd/migrate up" (or scripts/migrate.sh up) explicitly before starting runtimes.\n'

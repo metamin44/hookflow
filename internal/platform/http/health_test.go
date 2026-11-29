@@ -245,14 +245,59 @@ func TestNewServerSettings(t *testing.T) {
 	if server.MaxHeaderBytes != maxHeaderBytes {
 		t.Fatalf("MaxHeaderBytes = %d", server.MaxHeaderBytes)
 	}
-	if server.ReadTimeout != 0 {
-		t.Fatalf("ReadTimeout = %v, want unset", server.ReadTimeout)
+	if server.ReadTimeout != readTimeout {
+		t.Fatalf("ReadTimeout = %v, want %v", server.ReadTimeout, readTimeout)
 	}
-	if server.WriteTimeout != 0 {
-		t.Fatalf("WriteTimeout = %v, want unset", server.WriteTimeout)
+	if server.WriteTimeout != writeTimeout {
+		t.Fatalf("WriteTimeout = %v, want %v", server.WriteTimeout, writeTimeout)
 	}
 	if server.ErrorLog == nil {
 		t.Fatal("ErrorLog is nil")
+	}
+}
+
+func TestServerEnforcesReadTimeoutOnSlowBody(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	readErrCh := make(chan error, 1)
+	server := NewServer(listener.Addr().String(), nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+		_, err := io.ReadAll(r.Body)
+		readErrCh <- err
+		w.WriteHeader(nethttp.StatusRequestTimeout)
+	}), testLogger(io.Discard))
+	if server.ReadTimeout != 15*time.Second || server.WriteTimeout != 30*time.Second {
+		t.Fatalf("default timeouts = (%v, %v), want (15s, 30s)", server.ReadTimeout, server.WriteTimeout)
+	}
+	// Shorten ReadTimeout for a fast deterministic test.
+	server.ReadTimeout = 100 * time.Millisecond
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- server.Serve(listener) }()
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = server.Shutdown(ctx)
+		if serveErr := <-serveDone; serveErr != nil && !errors.Is(serveErr, nethttp.ErrServerClosed) {
+			t.Errorf("Serve() error: %v", serveErr)
+		}
+	}()
+
+	conn, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+	if _, err := io.WriteString(conn, "POST /slow HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n"); err != nil {
+		t.Fatalf("write headers: %v", err)
+	}
+	select {
+	case readErr := <-readErrCh:
+		if readErr == nil {
+			t.Fatal("slow-body read succeeded, want read timeout error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("server did not enforce ReadTimeout on slow request body")
 	}
 }
 

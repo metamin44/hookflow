@@ -3,7 +3,9 @@ package contract_test
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -537,6 +539,26 @@ func TestServerSigningMatchesPublicWebhookSDK(t *testing.T) {
 		5*time.Minute,
 	); err != nil {
 		t.Fatalf("server rejected SDK-signed request: %v", err)
+	}
+
+	// 5. Parity on extreme timestamps: both server and SDK reject overflow-prone
+	// future and epoch-zero timestamps.
+	for _, extremeTS := range []string{"0", "12000000000", "9223372036854775807"} {
+		sig := signing.SignatureScheme + "," + func() string {
+			mac := hmac.New(sha256.New, rawCurrent)
+			mac.Write(signing.CanonicalInput(deliveryID, extremeTS, body))
+			return base64.StdEncoding.EncodeToString(mac.Sum(nil))
+		}()
+		h := make(http.Header, 3)
+		h.Set(webhook.HeaderID, deliveryID)
+		h.Set(webhook.HeaderTimestamp, extremeTS)
+		h.Set(webhook.HeaderSignature, sig)
+		if _, err := verifier.Verify(h, body); !errors.Is(err, webhook.ErrTimestampOutsideTolerance) {
+			t.Fatalf("SDK Verify(%s) err = %v, want ErrTimestampOutsideTolerance", extremeTS, err)
+		}
+		if err := signing.VerifyWithTolerance(rawCurrent, deliveryID, extremeTS, body, sig, now, 5*time.Minute); !errors.Is(err, signing.ErrInvalidTimestamp) {
+			t.Fatalf("server VerifyWithTolerance(%s) err = %v, want ErrInvalidTimestamp", extremeTS, err)
+		}
 	}
 }
 

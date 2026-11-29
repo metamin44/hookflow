@@ -26,10 +26,12 @@ type FileProvider struct {
 	reader  io.Reader
 }
 
-// FileOptions are explicit construction seams. Production callers leave them
-// zero; tests may supply deterministic randomness.
+// FileOptions are explicit construction seams. Callers may supply AllowedKIDs
+// to restrict loaded key material to the active allowlist, and tests may supply
+// deterministic randomness.
 type FileOptions struct {
-	Reader io.Reader
+	Reader      io.Reader
+	AllowedKIDs []string
 }
 
 // NewFileProvider reads and strictly validates a local keyring file.
@@ -55,6 +57,30 @@ func NewFileProvider(path, currentKID string, opts FileOptions) (*FileProvider, 
 	if _, ok := keys[currentKID]; !ok {
 		clearKeys(keys)
 		return nil, fmt.Errorf("%w: current kid is not present in the keyring", ErrKeyring)
+	}
+	if len(opts.AllowedKIDs) > 0 {
+		allowed := make(map[string]struct{}, len(opts.AllowedKIDs))
+		for _, kid := range opts.AllowedKIDs {
+			if err := validKID(kid); err != nil {
+				clearKeys(keys)
+				return nil, err
+			}
+			if _, ok := keys[kid]; !ok {
+				clearKeys(keys)
+				return nil, fmt.Errorf("%w: configured kid is not present in the keyring", ErrKeyring)
+			}
+			allowed[kid] = struct{}{}
+		}
+		if _, ok := allowed[currentKID]; !ok {
+			clearKeys(keys)
+			return nil, fmt.Errorf("%w: current kid is not in the configured allowlist", ErrKeyring)
+		}
+		for kid, key := range keys {
+			if _, ok := allowed[kid]; !ok {
+				clear(key)
+				delete(keys, kid)
+			}
+		}
 	}
 	reader := opts.Reader
 	if reader == nil {

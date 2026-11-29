@@ -226,6 +226,45 @@ func TestAuthenticateInvalidStoredVerifier(t *testing.T) {
 	assertUnauthorized(t, err, "invalid_api_key")
 }
 
+func TestAuthenticatePersistedScopeFallback(t *testing.T) {
+	token, prefix := tokenFixture(t)
+	hash := hashedToken(t, token)
+
+	cases := []struct {
+		name       string
+		stored     []string
+		wantEvents bool
+		wantDeliv  bool
+		wantCanon  []string
+	}{
+		{"empty persisted defaults to events:write", []string{}, true, false, []string{apikey.ScopeEventsWrite}},
+		{"unknown only grants zero privileges", []string{"unknown"}, false, false, []string{}},
+		{"wildcard only grants zero privileges", []string{"*"}, false, false, []string{}},
+		{"blank only grants zero privileges", []string{""}, false, false, []string{}},
+		{"mixed known and unknown grants known only", []string{"unknown", apikey.ScopeDeliveriesRead}, false, true, []string{apikey.ScopeDeliveriesRead}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			record := baseRecord(prefix, hash)
+			record.Scopes = tc.stored
+			authenticator, _ := authenticatorFixture(t, record, token)
+			_, scopes, err := authenticator.Authenticate(context.Background(), "Bearer "+token)
+			if err != nil {
+				t.Fatalf("Authenticate() = %v", err)
+			}
+			if scopes.AllowsEventsWrite() != tc.wantEvents {
+				t.Fatalf("AllowsEventsWrite() = %v, want %v", scopes.AllowsEventsWrite(), tc.wantEvents)
+			}
+			if scopes.AllowsDeliveriesRead() != tc.wantDeliv {
+				t.Fatalf("AllowsDeliveriesRead() = %v, want %v", scopes.AllowsDeliveriesRead(), tc.wantDeliv)
+			}
+			if got := scopes.CanonicalStrings(); !reflect.DeepEqual(got, tc.wantCanon) {
+				t.Fatalf("CanonicalStrings() = %v, want %v", got, tc.wantCanon)
+			}
+		})
+	}
+}
+
 func assertUnauthorized(t *testing.T, err error, code string) {
 	t.Helper()
 	var httpErr *HTTPError

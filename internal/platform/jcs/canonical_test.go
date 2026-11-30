@@ -16,11 +16,19 @@ import (
 
 func readFixture(t *testing.T, name string) []byte {
 	t.Helper()
+
 	data, err := os.ReadFile("testdata/rfc8785/" + name)
 	if err != nil {
 		t.Fatalf("read fixture %s: %v", name, err)
 	}
-	return bytes.TrimSuffix(data, []byte("\n"))
+
+	if bytes.HasSuffix(data, []byte("\r\n")) {
+		data = data[:len(data)-2]
+	} else {
+		data = bytes.TrimSuffix(data, []byte("\n"))
+	}
+
+	return data
 }
 
 func TestRFC8785Section322CanonicalBytes(t *testing.T) {

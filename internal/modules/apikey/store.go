@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // ErrNotFound reports a missing api_keys row.
@@ -71,6 +72,34 @@ type AuthRecord struct {
 type Querier interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+// Execer is the optional write surface satisfied by *pgxpool.Pool and pgx.Tx
+// for best-effort last_used_at updates.
+type Execer interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
+// TouchLastUsed records last_used_at on an API key when it is unset or older
+// than minInterval. The database-side time guard remains authoritative across
+// multiple replicas even when each process maintains its own in-memory throttle.
+func TouchLastUsed(ctx context.Context, exec Execer, organizationID, keyID string, minInterval time.Duration) error {
+	if exec == nil {
+		return nil
+	}
+	secs := minInterval.Seconds()
+	if secs < 0 {
+		secs = 0
+	}
+	const statement = `UPDATE api_keys
+		SET last_used_at = now()
+		WHERE organization_id = $1::uuid
+		  AND id = $2::uuid
+		  AND (last_used_at IS NULL OR last_used_at < now() - make_interval(secs => $3::double precision))`
+	if _, err := exec.Exec(ctx, statement, organizationID, keyID, secs); err != nil {
+		return fmt.Errorf("touch api key last_used_at: %w", err)
+	}
+	return nil
 }
 
 // selectColumns is the authentication/persistence projection. It includes the

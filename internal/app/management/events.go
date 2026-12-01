@@ -62,9 +62,12 @@ func (h *Handler) ingestEvent(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, r, appErr)
 		return
 	}
+	sourceIP, _ := h.clientIP(r)
 	result, err := h.events.AcceptEvent(r.Context(), eventapp.AcceptInput{
 		OrganizationID: identity.OrganizationID,
 		IdempotencyKey: key,
+		APIKeyID:       identity.APIKeyID,
+		SourceIP:       sourceIP,
 		Body:           body,
 	})
 	if err != nil {

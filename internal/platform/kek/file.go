@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"sync"
 
 	"github.com/metamin44/hookflow/internal/platform/secrets"
 )
@@ -18,9 +19,12 @@ import (
 // FileProvider is the development-only local keyring provider.
 //
 // The ring is read once at construction; a missing, unreadable, malformed,
-// wrongly-sized, or insecurely permissioned ring fails startup. Key material is
-// held in memory and never formatted, logged, or echoed through an error.
+// symlinked, wrongly-sized, or insecurely permissioned ring fails startup. Key
+// material is held in memory, zeroized on Close, and never formatted, logged,
+// or echoed through an error.
 type FileProvider struct {
+	mu      sync.RWMutex
+	closed  bool
 	current string
 	keys    map[string][]byte
 	reader  io.Reader
@@ -90,10 +94,37 @@ func NewFileProvider(path, currentKID string, opts FileOptions) (*FileProvider, 
 }
 
 // CurrentKID returns the configured active wrapping key id.
-func (p *FileProvider) CurrentKID() string { return p.current }
+func (p *FileProvider) CurrentKID() string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.current
+}
+
+// Close zeroizes all loaded key material and marks the provider closed. It is
+// idempotent and safe to call concurrently with Wrap/Unwrap/ValidateKIDs.
+func (p *FileProvider) Close() error {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return nil
+	}
+	clearKeys(p.keys)
+	clear(p.keys)
+	p.keys = nil
+	p.closed = true
+	return nil
+}
 
 // ValidateKIDs fails when a configured allowed kid is absent from the ring.
 func (p *FileProvider) ValidateKIDs(kids []string) error {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.closed {
+		return fmt.Errorf("%w: keyring provider is closed", ErrKeyring)
+	}
 	for _, kid := range kids {
 		if err := validKID(kid); err != nil {
 			return err
@@ -109,6 +140,11 @@ func (p *FileProvider) ValidateKIDs(kids []string) error {
 func (p *FileProvider) Wrap(ctx context.Context, dek []byte, c Context) (Wrapped, error) {
 	if err := contextDone(ctx); err != nil {
 		return Wrapped{}, err
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.closed {
+		return Wrapped{}, fmt.Errorf("%w: keyring provider is closed", ErrKeyring)
 	}
 	key, ok := p.keys[p.current]
 	if !ok {
@@ -136,6 +172,11 @@ func (p *FileProvider) Unwrap(ctx context.Context, w Wrapped, c Context) ([]byte
 	}
 	if err := validKID(w.KID); err != nil {
 		return nil, ErrInvalidWrappedKey
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.closed {
+		return nil, fmt.Errorf("%w: keyring provider is closed", ErrKeyring)
 	}
 	key, ok := p.keys[w.KID]
 	if !ok {
@@ -165,7 +206,17 @@ func (p *FileProvider) Rewrap(ctx context.Context, w Wrapped, c Context) (Wrappe
 }
 
 func readKeyringFile(path string) ([]byte, error) {
-	// #nosec G304 -- keyring path is operator-supplied startup configuration validated as a regular file.
+	linfo, err := os.Lstat(path)
+	if err != nil {
+		return nil, fmt.Errorf("%w: keyring file cannot be inspected", ErrKeyring)
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%w: keyring path must not be a symlink", ErrKeyring)
+	}
+	if !linfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: keyring path is not a regular file", ErrKeyring)
+	}
+	// #nosec G304 -- keyring path is operator-supplied startup configuration verified non-symlink via Lstat and SameFile.
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("%w: keyring file cannot be opened", ErrKeyring)
@@ -175,8 +226,8 @@ func readKeyringFile(path string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: keyring file cannot be inspected", ErrKeyring)
 	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%w: keyring path is not a regular file", ErrKeyring)
+	if !info.Mode().IsRegular() || !os.SameFile(linfo, info) {
+		return nil, fmt.Errorf("%w: keyring file changed or is not a regular file", ErrKeyring)
 	}
 	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
 		return nil, fmt.Errorf("%w: keyring file permissions must be 0600", ErrKeyring)

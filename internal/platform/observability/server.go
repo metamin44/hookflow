@@ -21,41 +21,33 @@ type Server struct {
 	closeErr  error
 }
 
-// StartServer binds and serves process-local metrics (and liveness/readiness
-// endpoints when queried). A bind failure is returned rather than silently
+// StartServer binds and serves the process-local /metrics endpoint strictly
+// on the exact /metrics path. A bind failure is returned rather than silently
 // disabling observability.
 func StartServer(ctx context.Context, address string, metrics *Metrics, logger *slog.Logger) (*Server, error) {
-	return StartOperationalServer(ctx, address, metrics, nil, logger)
-}
-
-// StartOperationalServer binds an internal operational HTTP server exposing:
-//   - GET /metrics (and / for compatibility): Prometheus text exposition
-//   - GET /health/live: process liveness (always 200 while serving)
-//   - GET /health/ready: dependency readiness (200 if readiness check returns nil, 503 otherwise)
-func StartOperationalServer(ctx context.Context, address string, metrics *Metrics, readiness func(context.Context) error, logger *slog.Logger) (*Server, error) {
-	if logger == nil {
-		logger = slog.Default()
-	}
 	if metrics == nil {
 		metrics = New()
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", address)
-	if err != nil {
-		return nil, fmt.Errorf("listen metrics: %w", err)
-	}
-	if tcpAddr, ok := listener.Addr().(*net.TCPAddr); !ok || tcpAddr.IP.IsUnspecified() {
-		_ = listener.Close()
-		return nil, errors.New("metrics listener must not bind an unspecified address")
-	}
-
 	mux := http.NewServeMux()
-	metricsHandler := metrics.Handler()
-	mux.Handle("/metrics", metricsHandler)
-	mux.Handle("/", metricsHandler)
+	mux.Handle("/metrics", metrics.Handler())
+	return startHTTPServer(ctx, address, mux, logger)
+}
+
+// StartOperationalServer binds an internal operational HTTP server exposing:
+//   - GET /metrics: Prometheus text exposition
+//   - GET /health/live: process liveness (always 200 while serving)
+//   - GET /health/ready: dependency readiness (200 if readiness check returns nil, 503 otherwise)
+func StartOperationalServer(ctx context.Context, address string, metrics *Metrics, readiness func(context.Context) error, logger *slog.Logger) (*Server, error) {
+	if metrics == nil {
+		metrics = New()
+	}
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", metrics.Handler())
 	mux.HandleFunc("/health/live", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/health/live" {
+			http.NotFound(w, r)
+			return
+		}
 		if r.Method != http.MethodGet {
 			w.Header().Set("Allow", http.MethodGet)
 			writeProbeJSON(w, http.StatusMethodNotAllowed, `{"error":"method_not_allowed"}`+"\n")
@@ -64,6 +56,10 @@ func StartOperationalServer(ctx context.Context, address string, metrics *Metric
 		writeProbeJSON(w, http.StatusOK, `{"status":"ok"}`+"\n")
 	})
 	mux.HandleFunc("/health/ready", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/health/ready" {
+			http.NotFound(w, r)
+			return
+		}
 		if r.Method != http.MethodGet {
 			w.Header().Set("Allow", http.MethodGet)
 			writeProbeJSON(w, http.StatusMethodNotAllowed, `{"error":"method_not_allowed"}`+"\n")
@@ -80,6 +76,24 @@ func StartOperationalServer(ctx context.Context, address string, metrics *Metric
 		}
 		writeProbeJSON(w, http.StatusOK, `{"status":"ready"}`+"\n")
 	})
+	return startHTTPServer(ctx, address, mux, logger)
+}
+
+func startHTTPServer(ctx context.Context, address string, mux *http.ServeMux, logger *slog.Logger) (*Server, error) {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", address)
+	if err != nil {
+		return nil, fmt.Errorf("listen metrics: %w", err)
+	}
+	if tcpAddr, ok := listener.Addr().(*net.TCPAddr); !ok || tcpAddr.IP.IsUnspecified() {
+		_ = listener.Close()
+		return nil, errors.New("metrics listener must not bind an unspecified address")
+	}
 
 	server := &http.Server{
 		Handler: mux, ReadHeaderTimeout: 5 * time.Second,

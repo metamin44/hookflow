@@ -4,11 +4,16 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/metamin44/hookflow/internal/platform/observability"
 )
 
 type batchResult struct {
@@ -221,5 +226,121 @@ func TestSweepRejectsInvalidOptions(t *testing.T) {
 				t.Fatalf("error %q does not contain %q", err, tt.errSub)
 			}
 		})
+	}
+}
+
+func TestSweepMetricsSuccessFullBatchStreakAndError(t *testing.T) {
+	store := &fakeStore{
+		results: []batchResult{
+			// Tick 1: two full batches (hits MaxBatchesPerTick=2 -> streak=1, deleted=20)
+			{deleted: 10}, {deleted: 10},
+			// Tick 2: first full batch succeeds (10 rows), second batch errors
+			{deleted: 10}, {err: errors.New("lock timeout")},
+		},
+	}
+	opts := Options{BatchSize: 10, Interval: time.Minute, MaxBatchesPerTick: 2}
+	sweeper := NewSweeper(store, opts, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	metrics := observability.New()
+	sweeper.SetMetrics(metrics)
+
+	sweeper.tick(context.Background())
+	if got := metrics.Get(metricIdempotencySweepDeletedTotal); got != 20 {
+		t.Fatalf("deleted_total after tick 1 = %d, want 20", got)
+	}
+	if got := metrics.Get(metricIdempotencySweepBatchesTotal); got != 2 {
+		t.Fatalf("batches_total after tick 1 = %d, want 2", got)
+	}
+	if got := metrics.Get(metricIdempotencySweepFullBatchStreak); got != 1 {
+		t.Fatalf("full_batch_streak after tick 1 = %d, want 1", got)
+	}
+
+	sweeper.tick(context.Background())
+	if got := metrics.Get(metricIdempotencySweepDeletedTotal); got != 30 {
+		t.Fatalf("deleted_total after tick 2 partial error = %d, want 30", got)
+	}
+	if got := metrics.Get(metricIdempotencySweepBatchesTotal); got != 3 {
+		t.Fatalf("batches_total after tick 2 partial error = %d, want 3", got)
+	}
+	if got := metrics.Get(metricIdempotencySweepErrorsTotal); got != 1 {
+		t.Fatalf("errors_total after tick 2 = %d, want 1", got)
+	}
+	if got := metrics.Get(metricIdempotencySweepFullBatchStreak); got != 0 {
+		t.Fatalf("full_batch_streak after error = %d, want 0", got)
+	}
+
+	rec := httptest.NewRecorder()
+	metrics.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := rec.Body.String()
+	for _, want := range []string{
+		`# TYPE hookflow_idempotency_sweep_full_batch_streak gauge`,
+		`hookflow_idempotency_sweep_ticks_total{outcome="success"} 1`,
+		`hookflow_idempotency_sweep_ticks_total{outcome="error"} 1`,
+		`# TYPE hookflow_idempotency_sweep_duration_seconds histogram`,
+		`hookflow_idempotency_sweep_duration_seconds_count 2`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("sweeper metrics missing %q:\n%s", want, body)
+		}
+	}
+}
+
+type cancelAfterFirstBatchStore struct {
+	batch2Entered chan struct{}
+}
+
+func (s *cancelAfterFirstBatchStore) DeleteExpiredBatch(ctx context.Context, _ int) (int, error) {
+	select {
+	case <-s.batch2Entered:
+		<-ctx.Done()
+		return 0, ctx.Err()
+	default:
+		close(s.batch2Entered)
+		return 10, nil
+	}
+}
+
+func TestSweepMetricsRecordsCommittedBatchesOnMidTickCancellation(t *testing.T) {
+	store := &cancelAfterFirstBatchStore{batch2Entered: make(chan struct{})}
+	opts := Options{BatchSize: 10, Interval: time.Minute, MaxBatchesPerTick: 3}
+	sweeper := NewSweeper(store, opts, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	metrics := observability.New()
+	sweeper.SetMetrics(metrics)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	ticks := make(chan time.Time)
+	done := make(chan error, 1)
+	go func() {
+		done <- sweeper.run(ctx, ticks)
+	}()
+
+	ticks <- time.Now()
+	<-store.batch2Entered
+	cancel()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("run() error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("sweeper did not stop after cancellation")
+	}
+
+	if got := metrics.Get(metricIdempotencySweepDeletedTotal); got != 10 {
+		t.Fatalf("committed deleted_total on mid-tick cancel = %d, want 10", got)
+	}
+	if got := metrics.Get(metricIdempotencySweepBatchesTotal); got != 1 {
+		t.Fatalf("committed batches_total on mid-tick cancel = %d, want 1", got)
+	}
+	if got := metrics.Get(metricIdempotencySweepErrorsTotal); got != 0 {
+		t.Fatalf("errors_total incremented on cancellation = %d, want 0", got)
+	}
+
+	rec := httptest.NewRecorder()
+	metrics.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := rec.Body.String()
+	if !strings.Contains(body, `hookflow_idempotency_sweep_ticks_total{outcome="error"} 0`) ||
+		!strings.Contains(body, `hookflow_idempotency_sweep_ticks_total{outcome="success"} 0`) {
+		t.Fatalf("cancellation unexpectedly altered tick outcome counters:\n%s", body)
 	}
 }

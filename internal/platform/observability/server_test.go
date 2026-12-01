@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -66,5 +67,51 @@ func TestStartServerNilLoggerAndCloseBeforeCancelStopsWatcher(t *testing.T) {
 	// Second Close must be idempotent.
 	if err := server.Close(shutdownCtx); err != nil {
 		t.Fatalf("second Close() error: %v", err)
+	}
+}
+
+func TestStartServerRestrictsToExactGETMetricsOnly(t *testing.T) {
+	metrics := New()
+	metrics.Set("hookflow_ingest_number_inexact_total", 7)
+
+	srv, err := StartServer(context.Background(), "127.0.0.1:0", metrics, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Close(ctx)
+	})
+
+	client := &http.Client{Timeout: 2 * time.Second}
+	base := "http://" + srv.Addr()
+	do := func(method, path string) int {
+		t.Helper()
+		req, err := http.NewRequestWithContext(context.Background(), method, base+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	if code := do(http.MethodGet, "/metrics"); code != http.StatusOK {
+		t.Fatalf("GET /metrics = %d, want 200", code)
+	}
+	for _, disallowedPath := range []string{"/", "/metrics/", "/metrics/extra", "/health/live", "/health/ready", "/debug/pprof/"} {
+		if code := do(http.MethodGet, disallowedPath); code != http.StatusNotFound {
+			t.Fatalf("GET %s = %d, want 404", disallowedPath, code)
+		}
+	}
+	for _, disallowedMethod := range []string{http.MethodPost, http.MethodHead, http.MethodPut} {
+		if code := do(disallowedMethod, "/metrics"); code != http.StatusMethodNotAllowed {
+			t.Fatalf("%s /metrics = %d, want 405", disallowedMethod, code)
+		}
 	}
 }

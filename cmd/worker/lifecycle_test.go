@@ -89,8 +89,10 @@ func baseDependencies(t *testing.T) (dependencies, *fakePool, *fakeConsumer) {
 		newProvider: func(config.DeliverySecurity) (kek.Provider, error) {
 			return kek.NewMemoryProvider("kek-1", map[string][]byte{"kek-1": make([]byte, 32)}, nil)
 		},
-		newSweeper:  func(pool, config.IdempotencySweep, *slog.Logger) component { return &fakeComponent{} },
-		newRecovery: func(pool, config.Recovery, *slog.Logger) component { return &fakeComponent{} },
+		newSweeper: func(pool, config.IdempotencySweep, *slog.Logger, *observability.Metrics) component {
+			return &fakeComponent{}
+		},
+		newRecovery: func(pool, config.Recovery, *slog.Logger, *observability.Metrics) component { return &fakeComponent{} },
 		newConsumer: func(context.Context, pool, config.DeliveryWorker, config.DeliverySecurity, kek.Provider, config.RabbitMQ, *slog.Logger, *observability.Metrics) (consumerComponent, error) {
 			return consumer, nil
 		},
@@ -118,7 +120,7 @@ func TestRunStopsOnContextCancellation(t *testing.T) {
 
 func TestRunReturnsComponentError(t *testing.T) {
 	deps, db, _ := baseDependencies(t)
-	deps.newRecovery = func(pool, config.Recovery, *slog.Logger) component {
+	deps.newRecovery = func(pool, config.Recovery, *slog.Logger, *observability.Metrics) component {
 		return &fakeComponent{run: func(context.Context) error { return errors.New("sweep exploded") }}
 	}
 	err := run(context.Background(), deps)
@@ -134,7 +136,7 @@ func TestRunFailsClosedOnConsumerStartup(t *testing.T) {
 	deps, db, consumer := baseDependencies(t)
 	consumer.start = func(context.Context) error { return errors.New("topology mismatch") }
 	sweeperStarted := false
-	deps.newSweeper = func(pool, config.IdempotencySweep, *slog.Logger) component {
+	deps.newSweeper = func(pool, config.IdempotencySweep, *slog.Logger, *observability.Metrics) component {
 		sweeperStarted = true
 		return &fakeComponent{}
 	}
@@ -161,8 +163,12 @@ func TestRunUsesOneOverallShutdownDeadline(t *testing.T) {
 			return nil
 		}}
 	}
-	deps.newSweeper = func(pool, config.IdempotencySweep, *slog.Logger) component { return delayed(0, 60*time.Millisecond) }
-	deps.newRecovery = func(pool, config.Recovery, *slog.Logger) component { return delayed(1, 60*time.Millisecond) }
+	deps.newSweeper = func(pool, config.IdempotencySweep, *slog.Logger, *observability.Metrics) component {
+		return delayed(0, 60*time.Millisecond)
+	}
+	deps.newRecovery = func(pool, config.Recovery, *slog.Logger, *observability.Metrics) component {
+		return delayed(1, 60*time.Millisecond)
+	}
 	consumer := &fakeConsumer{}
 	consumer.run = func(context.Context) error {
 		timer := time.NewTimer(150 * time.Millisecond)
@@ -200,7 +206,7 @@ func TestComponentFailureCancelsAndJoinsOtherComponents(t *testing.T) {
 		<-release
 		return nil
 	}
-	deps.newRecovery = func(pool, config.Recovery, *slog.Logger) component {
+	deps.newRecovery = func(pool, config.Recovery, *slog.Logger, *observability.Metrics) component {
 		return &fakeComponent{run: func(context.Context) error { return errors.New("recovery failed") }}
 	}
 	done := make(chan error, 1)
@@ -326,7 +332,7 @@ func TestRunTimeoutLeavesPoolOpenWhileMaintenanceComponentMayBeActive(t *testing
 	deps, db, _ := baseDependencies(t)
 	release := make(chan struct{})
 	sweeperReturned := make(chan struct{})
-	deps.newSweeper = func(pool, config.IdempotencySweep, *slog.Logger) component {
+	deps.newSweeper = func(pool, config.IdempotencySweep, *slog.Logger, *observability.Metrics) component {
 		return &fakeComponent{run: func(context.Context) error {
 			defer close(sweeperReturned)
 			<-release
@@ -490,4 +496,192 @@ func TestRunOperationalReadinessRequiresBrokerAndDatabase(t *testing.T) {
 	if testErr != nil {
 		t.Fatal(testErr)
 	}
+}
+
+type trackingProvider struct {
+	kek.Provider
+	closeCount int
+	onClose    func()
+}
+
+func (p *trackingProvider) Close() error {
+	p.closeCount++
+	if p.onClose != nil {
+		p.onClose()
+	}
+	return nil
+}
+
+type orderingPool struct {
+	fakePool
+	onClose func()
+}
+
+func (p *orderingPool) Close() {
+	p.fakePool.Close()
+	if p.onClose != nil {
+		p.onClose()
+	}
+}
+
+func TestRunClosesKEKProviderAfterConsumerQuiescent(t *testing.T) {
+	deps, _, consumer := baseDependencies(t)
+	var events []string
+	op := &orderingPool{onClose: func() { events = append(events, "pool.Close") }}
+	deps.newPool = func(context.Context, config.Database, int) (pool, error) { return op, nil }
+
+	mem, err := kek.NewMemoryProvider("kek-1", map[string][]byte{"kek-1": make([]byte, 32)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tp := &trackingProvider{
+		Provider: mem,
+		onClose:  func() { events = append(events, "provider.Close") },
+	}
+	deps.newProvider = func(config.DeliverySecurity) (kek.Provider, error) { return tp, nil }
+
+	consumer.run = func(ctx context.Context) error {
+		<-ctx.Done()
+		events = append(events, "consumer.Returned")
+		return nil
+	}
+
+	started := make(chan struct{})
+	deps.onStarted = func() { close(started) }
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- run(ctx, deps) }()
+	<-started
+	if tp.closeCount != 0 {
+		t.Fatalf("provider closed while worker running (%d)", tp.closeCount)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("run error = %v", err)
+	}
+	if tp.closeCount != 1 {
+		t.Fatalf("provider Close() calls = %d, want 1", tp.closeCount)
+	}
+	if op.closed != 1 {
+		t.Fatalf("pool Close() calls = %d, want 1", op.closed)
+	}
+	gotOrder := strings.Join(events, " -> ")
+	wantOrder := "consumer.Returned -> provider.Close -> pool.Close"
+	if gotOrder != wantOrder {
+		t.Fatalf("shutdown order = %q, want %q", gotOrder, wantOrder)
+	}
+}
+
+func TestRunDoesNotCloseKEKProviderWhileConsumerNotQuiescent(t *testing.T) {
+	deps, db, consumer := baseDependencies(t)
+	mem, err := kek.NewMemoryProvider("kek-1", map[string][]byte{"kek-1": make([]byte, 32)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tp := &trackingProvider{Provider: mem}
+	deps.newProvider = func(config.DeliverySecurity) (kek.Provider, error) { return tp, nil }
+	consumer.quiescent = func() bool { return false }
+
+	started := make(chan struct{})
+	deps.onStarted = func() { close(started) }
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- run(ctx, deps) }()
+	<-started
+	cancel()
+	err = <-done
+	if err == nil || !strings.Contains(err.Error(), "tracked settlement remains active") {
+		t.Fatalf("run error = %v, want non-quiescent shutdown guard error", err)
+	}
+	if tp.closeCount != 0 {
+		t.Fatalf("provider closed %d times while consumer not quiescent, want 0", tp.closeCount)
+	}
+	if db.closed != 0 {
+		t.Fatalf("pool closed %d times while consumer not quiescent, want 0", db.closed)
+	}
+}
+
+func TestRunClosesKEKProviderOnStartupFailure(t *testing.T) {
+	t.Run("runtime settings failure", func(t *testing.T) {
+		deps, _, _ := baseDependencies(t)
+		mem, err := kek.NewMemoryProvider("kek-1", map[string][]byte{"kek-1": make([]byte, 32)}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tp := &trackingProvider{Provider: mem}
+		deps.newProvider = func(config.DeliverySecurity) (kek.Provider, error) { return tp, nil }
+		deps.loadRabbitMQ = func() (config.RabbitMQ, error) { return config.RabbitMQ{}, errors.New("bad rabbit config") }
+
+		if err := run(context.Background(), deps); err == nil {
+			t.Fatal("expected error from loadRabbitMQ")
+		}
+		if tp.closeCount != 1 {
+			t.Fatalf("provider Close() calls = %d, want 1", tp.closeCount)
+		}
+	})
+
+	t.Run("pool initialization failure", func(t *testing.T) {
+		deps, _, _ := baseDependencies(t)
+		mem, err := kek.NewMemoryProvider("kek-1", map[string][]byte{"kek-1": make([]byte, 32)}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tp := &trackingProvider{Provider: mem}
+		deps.newProvider = func(config.DeliverySecurity) (kek.Provider, error) { return tp, nil }
+		deps.newPool = func(context.Context, config.Database, int) (pool, error) { return nil, errors.New("db unreachable") }
+
+		if err := run(context.Background(), deps); err == nil {
+			t.Fatal("expected error from newPool")
+		}
+		if tp.closeCount != 1 {
+			t.Fatalf("provider Close() calls = %d, want 1", tp.closeCount)
+		}
+	})
+}
+
+func TestRunWorkerLogLevelAndSweeperMetricsWiring(t *testing.T) {
+	t.Run("invalid log level fails startup and closes provider", func(t *testing.T) {
+		deps, _, _ := baseDependencies(t)
+		mem, err := kek.NewMemoryProvider("kek-1", map[string][]byte{"kek-1": make([]byte, 32)}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tp := &trackingProvider{Provider: mem}
+		deps.newProvider = func(config.DeliverySecurity) (kek.Provider, error) { return tp, nil }
+		deps.loadLogLevel = func() (slog.Level, error) {
+			return 0, errors.New("invalid log level")
+		}
+		if err := run(context.Background(), deps); err == nil || !strings.Contains(err.Error(), "load log level configuration") {
+			t.Fatalf("run() error = %v, want log level failure", err)
+		}
+		if tp.closeCount != 1 {
+			t.Fatalf("provider Close() calls = %d, want 1", tp.closeCount)
+		}
+	})
+
+	t.Run("passes shared observability registry to sweeper and recovery", func(t *testing.T) {
+		deps, _, _ := baseDependencies(t)
+		var sweeperMetrics, recoveryMetrics *observability.Metrics
+		deps.newSweeper = func(_ pool, _ config.IdempotencySweep, _ *slog.Logger, m *observability.Metrics) component {
+			sweeperMetrics = m
+			return &fakeComponent{}
+		}
+		deps.newRecovery = func(_ pool, _ config.Recovery, _ *slog.Logger, m *observability.Metrics) component {
+			recoveryMetrics = m
+			return &fakeComponent{}
+		}
+		started := make(chan struct{})
+		deps.onStarted = func() { close(started) }
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- run(ctx, deps) }()
+		<-started
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if sweeperMetrics == nil || recoveryMetrics == nil || sweeperMetrics != recoveryMetrics {
+			t.Fatalf("expected shared non-nil metrics registry, got sweeper=%p recovery=%p", sweeperMetrics, recoveryMetrics)
+		}
+	})
 }

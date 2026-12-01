@@ -37,7 +37,7 @@ func (h *Handler) retryDelivery(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, r, appErr)
 		return
 	}
-	result, err := h.service.RetryDelivery(r.Context(), identity, requestMeta(r), deliveryID, key)
+	result, err := h.service.RetryDelivery(r.Context(), identity, h.requestMeta(r), deliveryID, key)
 	if err != nil {
 		h.writeError(w, r, err)
 		return

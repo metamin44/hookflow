@@ -69,6 +69,7 @@ func (h *Handler) getEvent(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, r, err)
 		return
 	}
+	h.logSecurityEvent(r, "security.payload_read", http.StatusOK, "", &identity, "event_id", eventID)
 	writeJSON(w, http.StatusOK, detail)
 }
 

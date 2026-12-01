@@ -6,12 +6,15 @@ import (
 	"io"
 	"log/slog"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/metamin44/hookflow/internal/app/outbox"
 	"github.com/metamin44/hookflow/internal/platform/config"
+	"github.com/metamin44/hookflow/internal/platform/observability"
 )
 
 type fakeStore struct {
@@ -100,7 +103,7 @@ func TestTickPublishesOnlyConfirmed(t *testing.T) {
 }
 
 func TestTickNeverMarksUnknownPublished(t *testing.T) {
-	for _, result := range []PublishResult{ResultUnknown, ResultReturned, ResultNacked} {
+	for _, result := range []PublishResult{ResultUnknown, ResultReturned} {
 		t.Run(string(result), func(t *testing.T) {
 			store := &fakeStore{claims: []outbox.Claim{testClaim("44444444-4444-4444-8444-444444444444", 1)}}
 			broker := &fakeBroker{result: result, err: errors.New("transport lost")}
@@ -259,5 +262,63 @@ func TestTickStopsBeforePublishingExpiredLease(t *testing.T) {
 	}
 	if len(store.released) != 2 {
 		t.Fatalf("released = %v, want 2 untouched claims released", store.released)
+	}
+}
+
+func TestNewRelayInitializesActiveMetrics(t *testing.T) {
+	metrics := observability.New()
+	_, err := NewRelay(Options{
+		Config: config.Publisher{
+			BatchSize: 2, MaxClaims: 5, LeaseDuration: 30 * time.Second,
+			PollInterval: 500 * time.Millisecond, ReapInterval: 10 * time.Second,
+			BackoffBase: 2 * time.Second, BackoffCap: 60 * time.Second, BackoffMin: 100 * time.Millisecond, ConfirmTimeout: 5 * time.Second,
+		},
+		RabbitMQ: config.RabbitMQ{
+			URI: "amqp://user:password@localhost:5672/", ManagementURL: "http://localhost:15672", VHost: "/",
+			Heartbeat: 10 * time.Second, ConnectTimeout: 5 * time.Second, ReconnectMinBackoff: 500 * time.Millisecond, ReconnectMaxBackoff: 10 * time.Second,
+		},
+		ProcessID: "publisher-test",
+		Store:     &fakeStore{},
+		Broker:    &fakeBroker{},
+		NewToken:  outbox.RandomToken,
+		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Metrics:   metrics,
+	})
+	if err != nil {
+		t.Fatalf("NewRelay() error: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	metrics.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("metrics handler status = %d, want 200", rec.Code)
+	}
+	want := map[string]bool{
+		"hookflow_publisher_ready":           false,
+		"hookflow_publisher_in_flight":       false,
+		"hookflow_publisher_claimed_total":   false,
+		"hookflow_publisher_confirmed_total": false,
+		"hookflow_publisher_returned_total":  false,
+		"hookflow_publisher_unknown_total":   false,
+		"hookflow_publisher_reaped_total":    false,
+		"hookflow_publisher_reconnect_total": false,
+	}
+	for _, line := range strings.Split(rec.Body.String(), "\n") {
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 || !strings.HasPrefix(fields[0], "hookflow_publisher_") {
+			continue
+		}
+		if _, ok := want[fields[0]]; !ok {
+			t.Fatalf("unexpected publisher metric %q:\n%s", fields[0], rec.Body.String())
+		}
+		want[fields[0]] = true
+	}
+	for name, seen := range want {
+		if !seen {
+			t.Fatalf("metrics output missing %q:\n%s", name, rec.Body.String())
+		}
 	}
 }

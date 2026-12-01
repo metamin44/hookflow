@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/url"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -19,7 +20,9 @@ import (
 
 // Pool owns a PostgreSQL connection pool.
 type Pool struct {
-	pool *pgxpool.Pool
+	mu     sync.RWMutex
+	closed bool
+	pool   *pgxpool.Pool
 }
 
 // NewPoolConfig builds a pgxpool configuration from validated settings,
@@ -169,9 +172,37 @@ func (p *Pool) Ping(ctx context.Context) error {
 	return p.pool.Ping(ctx)
 }
 
-// Close releases the pool and all of its connections.
+// Close releases the pool and all of its connections. It is safe to call
+// repeatedly and concurrently with Stat.
 func (p *Pool) Close() {
-	p.pool.Close()
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	p.closed = true
+	raw := p.pool
+	p.mu.Unlock()
+	if raw != nil {
+		raw.Close()
+	}
+}
+
+// Stat returns the current pgxpool statistics snapshot, or nil when the pool
+// is nil or closed.
+func (p *Pool) Stat() *pgxpool.Stat {
+	if p == nil {
+		return nil
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.closed || p.pool == nil {
+		return nil
+	}
+	return p.pool.Stat()
 }
 
 // Raw returns the underlying pgxpool.Pool for repositories and health checks.

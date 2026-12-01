@@ -20,11 +20,10 @@ import (
 // to a successful T2 update.
 type PublishResult string
 
-// Publish results distinguish confirmed, returned, nacked and unknown outcomes.
+// Publish results distinguish confirmed, returned and unknown outcomes.
 const (
 	ResultConfirmed PublishResult = "confirmed"
 	ResultReturned  PublishResult = "returned"
-	ResultNacked    PublishResult = "nacked"
 	ResultUnknown   PublishResult = "unknown"
 )
 

@@ -256,13 +256,26 @@ Cleanup affects expired `idempotency_records` only; it does not delete event/del
 | Variable | Default | Validation / invariant |
 | --- | --- | --- |
 | `HOOKFLOW_METRICS_ADDR` | Empty (disabled) | Optional explicit `host:port`; port `1..65535`; empty/wildcard hosts, unspecified IPv4/IPv6 (including mapped forms), whitespace and `/` are rejected. Each process needs its own port. |
+| `HOOKFLOW_LOG_LEVEL` | `info` (when unset/blank) | Minimum JSON log level accepted by `cmd/api`, `cmd/worker`, `cmd/outbox-publisher`, and `cmd/retention-purge`: `debug`, `info`, `warn`/`warning`, `error` (case-insensitive). Unrecognized values fail startup. |
 
-The endpoint serves Prometheus text at `/metrics`, accepts GET only, and uses fixed low-cardinality metric names.
-`cmd/api`, `cmd/outbox-publisher` and `cmd/worker` all support the optional separate listener; no metrics route is
-added to the public API mux. The API registry collects the ingestion inexact-number counter. Loopback binding
-is recommended. Any explicit non-loopback bind requires an approved scrape topology plus network ACL/firewall
-restrictions; a private network is not automatically trusted. The shared metrics server also verifies the actual
-bound TCP address and refuses an unspecified/wildcard address even if a hostname resolves to one.
+The metrics endpoint serves Prometheus text strictly on exact `GET /metrics` (`X-Content-Type-Options: nosniff`, `Cache-Control: no-store`). Unregistered paths (including `/` and `/metrics/*`) return `404`; non-GET methods return `405` (`Allow: GET`). On `cmd/outbox-publisher` and `cmd/worker`, the operational listener also mounts exact `GET /health/live` and `GET /health/ready`. No metrics route is mounted on the public API mux. Loopback binding is recommended; any non-loopback bind requires an approved scrape topology plus network ACL/firewall restrictions. The shared metrics server verifies the bound TCP address and refuses unspecified/wildcard addresses.
+
+### Zero-dependency runtime metric catalog
+
+All metrics include `# HELP` and `# TYPE` metadata, keep labels strictly bounded (capped at 512 series per metric), and never include entity IDs, URLs, credentials, or raw error strings:
+
+- **PostgreSQL pool (`cmd/api`, `cmd/worker`, `cmd/outbox-publisher`, read via pull collector on `/metrics` scrape):**
+  - Gauges: `hookflow_db_pool_max_conns`, `hookflow_db_pool_total_conns`, `hookflow_db_pool_acquired_conns`, `hookflow_db_pool_idle_conns`, `hookflow_db_pool_constructing_conns`.
+  - Counters: `hookflow_db_pool_acquire_total`, `hookflow_db_pool_acquire_duration_seconds_total`, `hookflow_db_pool_empty_acquire_total`, `hookflow_db_pool_empty_acquire_wait_seconds_total`, `hookflow_db_pool_canceled_acquire_total`, `hookflow_db_pool_new_conns_total`, `hookflow_db_pool_max_lifetime_destroy_total`, `hookflow_db_pool_max_idle_destroy_total`.
+- **API `/v1` HTTP (`cmd/api`):**
+  - `hookflow_api_http_requests_total` (`counter`, labels: `method`, `route`, `status_class`, `status_code` — strict allowlist of HTTP methods, ServeMux templates or `unmatched`, and standard status codes).
+  - `hookflow_api_http_requests_in_flight` (`gauge`).
+  - `hookflow_api_http_request_duration_seconds` (`histogram`, labels: `method`, `route`).
+  - `hookflow_api_auth_failures_total` (`counter`, incremented on HTTP `401` rejections).
+  - `hookflow_api_rate_limited_preauth_total`, `hookflow_api_rate_limited_org_total` (`counter`), `hookflow_ingest_number_inexact_total` (`counter`).
+- **Worker sweepers (`cmd/worker`):**
+  - Recovery: `hookflow_recovery_runs_total` (`counter`, label: `outcome`=`success|error`), `hookflow_recovery_errors_total` (`counter`), `hookflow_recovery_run_duration_seconds` (`histogram`), `hookflow_recovery_last_success_timestamp_seconds` (`gauge`), `hookflow_recovery_pass_items_total` (`counter`, labels: `pass`=`expire|repair|rearm|stale`, `result`=`selected|applied|deferred|ineligible`), `hookflow_recovery_oldest_candidate_age_seconds` (`gauge`, label: `pass`).
+  - Idempotency cleanup: `hookflow_idempotency_sweep_ticks_total` (`counter`, label: `outcome`=`success|error`), `hookflow_idempotency_sweep_errors_total` (`counter`), `hookflow_idempotency_sweep_deleted_total` (`counter`), `hookflow_idempotency_sweep_batches_total` (`counter`), `hookflow_idempotency_sweep_full_batch_streak` (`gauge`), `hookflow_idempotency_sweep_duration_seconds` (`histogram`).
 
 ## Management API authentication
 

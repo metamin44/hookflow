@@ -98,6 +98,9 @@ func run(args []string, stdout, stderr io.Writer, deps dependencies) int {
 		_, _ = fmt.Fprintf(stderr, "error: initialize KEK provider: %v\n", err)
 		return exitFailure
 	}
+	if closer, ok := provider.(io.Closer); ok {
+		defer func() { _ = closer.Close() }()
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

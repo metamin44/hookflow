@@ -52,8 +52,9 @@ type dependencies struct {
 	loadDeliverySecurity func() (config.DeliverySecurity, error)
 	loadEndpointLimits   func() (config.EndpointLimits, error)
 	loadMetricsAddr      func() (string, error)
+	loadLogLevel         func() (slog.Level, error)
 	newPool              func(context.Context, config.Database) (pool, error)
-	newManagement        func(pool, config.API, config.DeliverySecurity, config.EndpointLimits, *observability.Metrics, *slog.Logger) (managementRoutes, error)
+	newManagement        func(pool, config.API, config.DeliverySecurity, config.EndpointLimits, *observability.Metrics, *slog.Logger) (managementRoutes, io.Closer, error)
 	listen               func(network, address string) (net.Listener, error)
 	startMetrics         func(context.Context, string, *observability.Metrics, *slog.Logger) (metricsServer, error)
 	logOutput            io.Writer
@@ -69,6 +70,7 @@ func defaultDependencies() dependencies {
 		loadDeliverySecurity: config.LoadDeliverySecurity,
 		loadEndpointLimits:   config.LoadEndpointLimits,
 		loadMetricsAddr:      config.LoadMetricsAddr,
+		loadLogLevel:         config.LoadLogLevel,
 		newPool: func(ctx context.Context, cfg config.Database) (pool, error) {
 			return database.NewPool(ctx, cfg)
 		},
@@ -83,11 +85,11 @@ func defaultDependencies() dependencies {
 }
 
 // defaultManagementRoutes builds the Phase 6 management handler from the
-// existing pool, the development file provider and the endpoint ceiling.
-func defaultManagementRoutes(p pool, apiCfg config.API, security config.DeliverySecurity, limits config.EndpointLimits, metrics *observability.Metrics, logger *slog.Logger) (managementRoutes, error) {
+// existing pool, the configured KEK provider and the endpoint ceiling.
+func defaultManagementRoutes(p pool, apiCfg config.API, security config.DeliverySecurity, limits config.EndpointLimits, metrics *observability.Metrics, logger *slog.Logger) (managementRoutes, io.Closer, error) {
 	rawPool, ok := p.(interface{ Raw() *pgxpool.Pool })
 	if !ok {
-		return nil, errors.New("management routes require the PostgreSQL pool")
+		return nil, nil, errors.New("management routes require the PostgreSQL pool")
 	}
 	provider, err := kek.NewProvider(kek.FactoryConfig{
 		Mode:             string(security.Mode),
@@ -98,33 +100,46 @@ func defaultManagementRoutes(p pool, apiCfg config.API, security config.Delivery
 		AllowedProviders: security.AllowedProviders,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("initialize secret provider: %w", err)
+		return nil, nil, fmt.Errorf("initialize secret provider: %w", err)
+	}
+	providerCloser, _ := provider.(io.Closer)
+	closeOnErr := func() {
+		if providerCloser != nil {
+			_ = providerCloser.Close()
+		}
 	}
 	service, err := management.NewService(rawPool.Raw(), provider, limits.MaxActivePerOrganization, logger, secrets.DefaultReader())
 	if err != nil {
-		return nil, err
+		closeOnErr()
+		return nil, nil, err
 	}
 	authenticator, err := management.NewAuthenticator(rawPool.Raw(), apikey.NewVerifier())
 	if err != nil {
-		return nil, err
+		closeOnErr()
+		return nil, nil, err
 	}
 	if apiCfg.AuthCacheTTL > 0 {
 		if err := authenticator.EnablePositiveCache(apiCfg.AuthCacheTTL); err != nil {
-			return nil, fmt.Errorf("configure auth cache: %w", err)
+			closeOnErr()
+			return nil, nil, fmt.Errorf("configure auth cache: %w", err)
 		}
 	}
 	ingester, err := eventapp.NewService(rawPool.Raw(), eventapp.Options{Metrics: metrics, Logger: logger})
 	if err != nil {
-		return nil, err
+		closeOnErr()
+		return nil, nil, err
 	}
 	handler, err := management.NewHandler(service, authenticator, ingester, logger)
 	if err != nil {
-		return nil, err
+		closeOnErr()
+		return nil, nil, err
 	}
+	handler.SetTrustedProxyCIDRs(apiCfg.RateLimit.TrustedProxyCIDRs)
+	handler.SetMetrics(metrics)
 	if apiCfg.RateLimit.Enabled {
 		handler.SetRateLimiter(management.NewRateLimiter(apiCfg.RateLimit, metrics))
 	}
-	return handler.Register, nil
+	return handler.Register, providerCloser, nil
 }
 
 type apiStartupConfig struct {
@@ -133,11 +148,13 @@ type apiStartupConfig struct {
 	security    config.DeliverySecurity
 	limits      config.EndpointLimits
 	metricsAddr string
+	logLevel    slog.Level
 }
 
 func loadAPIStartupConfig(deps dependencies) (apiStartupConfig, error) {
 	var startup apiStartupConfig
 	var err error
+	startup.logLevel = slog.LevelInfo
 	cfg, err := deps.loadConfig()
 	if err != nil {
 		return startup, fmt.Errorf("load database configuration: %w", err)
@@ -159,6 +176,12 @@ func loadAPIStartupConfig(deps dependencies) (apiStartupConfig, error) {
 	if err != nil {
 		return startup, fmt.Errorf("load metrics configuration: %w", err)
 	}
+	if deps.loadLogLevel != nil {
+		startup.logLevel, err = deps.loadLogLevel()
+		if err != nil {
+			return startup, fmt.Errorf("load log level configuration: %w", err)
+		}
+	}
 	return startup, nil
 }
 
@@ -173,7 +196,7 @@ func run(ctx context.Context, deps dependencies) error {
 	if logOutput == nil {
 		logOutput = os.Stdout
 	}
-	logger := slog.New(slog.NewJSONHandler(logOutput, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	logger := slog.New(slog.NewJSONHandler(logOutput, &slog.HandlerOptions{Level: startup.logLevel}))
 	logger.Info("starting API", "addr", startup.api.Addr)
 
 	startupCtx, cancelStartup := context.WithTimeout(ctx, startupTimeout)
@@ -183,6 +206,15 @@ func run(ctx context.Context, deps dependencies) error {
 		logger.Error("PostgreSQL initialization failed", "error", err)
 		return fmt.Errorf("initialize PostgreSQL: %w", err)
 	}
+	if sp, ok := dbPool.(interface{ Stat() *pgxpool.Stat }); ok {
+		metrics.RegisterDBPoolStats(func() observability.DBPoolStats {
+			stat := sp.Stat()
+			if stat == nil {
+				return nil
+			}
+			return stat
+		})
+	}
 
 	timeout := deps.shutdownTimeout
 	if timeout <= 0 {
@@ -190,13 +222,25 @@ func run(ctx context.Context, deps dependencies) error {
 	}
 
 	var activeHandlers atomic.Int64
+	var providerCloser io.Closer
 	poolClosed := false
+	providerClosed := false
 	closePool := func(budget time.Duration) error {
-		if poolClosed {
+		if poolClosed && providerClosed {
 			return nil
 		}
 		if activeHandlers.Load() > 0 {
 			return errors.New("PostgreSQL pool left open because active HTTP handlers remain")
+		}
+		var closeErr error
+		if !providerClosed {
+			providerClosed = true
+			if providerCloser != nil {
+				closeErr = errors.Join(closeErr, providerCloser.Close())
+			}
+		}
+		if poolClosed {
+			return closeErr
 		}
 		poolClosed = true
 		closed := make(chan struct{})
@@ -211,9 +255,9 @@ func run(ctx context.Context, deps dependencies) error {
 		defer timer.Stop()
 		select {
 		case <-closed:
-			return nil
+			return closeErr
 		case <-timer.C:
-			return errors.New("PostgreSQL pool cleanup exceeded the shutdown deadline")
+			return errors.Join(closeErr, errors.New("PostgreSQL pool cleanup exceeded the shutdown deadline"))
 		}
 	}
 	defer func() {
@@ -224,11 +268,12 @@ func run(ctx context.Context, deps dependencies) error {
 
 	logger.Info("PostgreSQL pool initialized")
 
-	routes, err := deps.newManagement(dbPool, startup.api, startup.security, startup.limits, metrics, logger)
+	routes, closer, err := deps.newManagement(dbPool, startup.api, startup.security, startup.limits, metrics, logger)
 	if err != nil {
 		logger.Error("management route initialization failed", "error", err)
 		return fmt.Errorf("initialize management routes: %w", err)
 	}
+	providerCloser = closer
 
 	router := http.NewServeMux()
 	router.Handle("/", platformhttp.NewHandler(dbPool, logger))
@@ -236,7 +281,9 @@ func run(ctx context.Context, deps dependencies) error {
 	trackedRouter := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		activeHandlers.Add(1)
 		defer activeHandlers.Add(-1)
-		router.ServeHTTP(w, r)
+		reqID := management.ResolveRequestID(r)
+		w.Header().Set(management.RequestIDHeader, reqID)
+		router.ServeHTTP(w, r.WithContext(management.WithRequestID(r.Context(), reqID)))
 	})
 	server := platformhttp.NewServer(startup.api.Addr, trackedRouter, logger)
 

@@ -179,7 +179,9 @@ func TestBuildAndExecuteBatchAlignsIdempotencyLinkAndDestinationErrors(t *testin
 		Headers:        `{}`,
 	}}
 	batch, err := service.buildBatch(
-		"01920000-0000-7000-8000-000000000001",
+		AcceptInput{
+			OrganizationID: "01920000-0000-7000-8000-000000000001",
+		},
 		"01920000-0000-7000-8000-000000000002",
 		"01920000-0000-7000-8000-000000000003",
 		doc, dests, now,
@@ -216,5 +218,120 @@ func TestBuildAndExecuteBatchAlignsIdempotencyLinkAndDestinationErrors(t *testin
 	_, err = service.executeBatch(context.Background(), tx, batch, len(dests))
 	if err == nil || !strings.Contains(err.Error(), "insert delivery snapshot") {
 		t.Fatalf("executeBatch error = %v, want attributed to 'insert delivery snapshot'", err)
+	}
+}
+
+func TestBuildBatchEventProvenanceNormalization(t *testing.T) {
+	t.Parallel()
+
+	service, err := NewService(&forbiddenDatabase{}, Options{})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	doc, err := event.Parse([]byte(`{"event_type":"order.created","payload":{"id":1}}`))
+	if err != nil {
+		t.Fatalf("event.Parse: %v", err)
+	}
+	now := time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name         string
+		apiKeyID     string
+		sourceIP     string
+		wantAPIKeyID *string
+		wantSourceIP *string
+	}{
+		{
+			name:         "valid ipv4 and api key id",
+			apiKeyID:     "01920000-0000-7000-8000-000000000099",
+			sourceIP:     "203.0.113.42",
+			wantAPIKeyID: ptrString("01920000-0000-7000-8000-000000000099"),
+			wantSourceIP: ptrString("203.0.113.42"),
+		},
+		{
+			name:         "valid ipv6",
+			apiKeyID:     "  01920000-0000-7000-8000-000000000099  ",
+			sourceIP:     " 2001:db8::1 ",
+			wantAPIKeyID: ptrString("01920000-0000-7000-8000-000000000099"),
+			wantSourceIP: ptrString("2001:db8::1"),
+		},
+		{
+			name:         "ipv4-mapped ipv6 normalized to ipv4",
+			apiKeyID:     "01920000-0000-7000-8000-000000000099",
+			sourceIP:     "::ffff:198.51.100.7",
+			wantAPIKeyID: ptrString("01920000-0000-7000-8000-000000000099"),
+			wantSourceIP: ptrString("198.51.100.7"),
+		},
+		{
+			name:         "zoned ipv6 becomes nil",
+			apiKeyID:     "01920000-0000-7000-8000-000000000099",
+			sourceIP:     "fe80::1%eth0",
+			wantAPIKeyID: ptrString("01920000-0000-7000-8000-000000000099"),
+			wantSourceIP: nil,
+		},
+		{
+			name:         "invalid ip and blank api key id become nil",
+			apiKeyID:     "   ",
+			sourceIP:     "unknown",
+			wantAPIKeyID: nil,
+			wantSourceIP: nil,
+		},
+		{
+			name:         "host with port rejected to nil",
+			apiKeyID:     "",
+			sourceIP:     "203.0.113.42:8443",
+			wantAPIKeyID: nil,
+			wantSourceIP: nil,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			batch, err := service.buildBatch(
+				AcceptInput{
+					OrganizationID: "01920000-0000-7000-8000-000000000001",
+					APIKeyID:       tc.apiKeyID,
+					SourceIP:       tc.sourceIP,
+				},
+				"01920000-0000-7000-8000-000000000002",
+				"01920000-0000-7000-8000-000000000003",
+				doc, nil, now,
+			)
+			if err != nil {
+				t.Fatalf("buildBatch: %v", err)
+			}
+			args := batch.QueuedQueries[0].Arguments
+			if len(args) != 7 {
+				t.Fatalf("event insert arg count = %d, want 7", len(args))
+			}
+			gotKey, ok := args[5].(*string)
+			if !ok {
+				t.Fatalf("api_key_id arg type = %T, want *string", args[5])
+			}
+			gotIP, ok := args[6].(*string)
+			if !ok {
+				t.Fatalf("source_ip arg type = %T, want *string", args[6])
+			}
+			assertEqualOptString(t, "api_key_id", gotKey, tc.wantAPIKeyID)
+			assertEqualOptString(t, "source_ip", gotIP, tc.wantSourceIP)
+		})
+	}
+}
+
+func ptrString(s string) *string { return &s }
+
+func assertEqualOptString(t *testing.T, field string, got, want *string) {
+	t.Helper()
+	if want == nil {
+		if got != nil {
+			t.Fatalf("%s = %q, want nil", field, *got)
+		}
+		return
+	}
+	if got == nil {
+		t.Fatalf("%s = nil, want %q", field, *want)
+	}
+	if *got != *want {
+		t.Fatalf("%s = %q, want %q", field, *got, *want)
 	}
 }

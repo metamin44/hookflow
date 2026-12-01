@@ -6,15 +6,17 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
-	"net"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/metamin44/hookflow/internal/modules/apikey"
 	"github.com/metamin44/hookflow/internal/modules/endpoint"
 	"github.com/metamin44/hookflow/internal/modules/orgsubscription"
 	"github.com/metamin44/hookflow/internal/modules/subscription"
+	"github.com/metamin44/hookflow/internal/platform/observability"
 )
 
 const (
@@ -30,17 +32,37 @@ const (
 
 // Handler mounts the management routes on an http.ServeMux.
 type Handler struct {
-	service *Service
-	auth    *Authenticator
-	events  EventAcceptor
-	limiter *RateLimiter
-	logger  *slog.Logger
-	mux     *http.ServeMux
+	service        *Service
+	auth           *Authenticator
+	events         EventAcceptor
+	limiter        *RateLimiter
+	trustedProxies []netip.Prefix
+	metrics        *observability.Metrics
+	logger         *slog.Logger
+	mux            *http.ServeMux
+}
+
+// SetTrustedProxyCIDRs configures trusted reverse-proxy CIDRs used for
+// resolving client IP addresses consistently across rate limiting, event
+// provenance, audit metadata, and security logs.
+func (h *Handler) SetTrustedProxyCIDRs(cidrs []netip.Prefix) {
+	h.trustedProxies = slices.Clone(cidrs)
 }
 
 // SetRateLimiter attaches an optional bounded per-replica rate limiter.
 func (h *Handler) SetRateLimiter(limiter *RateLimiter) {
 	h.limiter = limiter
+	if limiter != nil && len(h.trustedProxies) == 0 && len(limiter.cfg.TrustedProxyCIDRs) > 0 {
+		h.trustedProxies = slices.Clone(limiter.cfg.TrustedProxyCIDRs)
+	}
+}
+
+func (h *Handler) clientIP(r *http.Request) (string, bool) {
+	addr := resolveClientIPAddr(r, h.trustedProxies)
+	if !addr.IsValid() || addr.Zone() != "" {
+		return "", false
+	}
+	return addr.String(), true
 }
 
 // NewHandler builds the management HTTP handler.
@@ -67,7 +89,32 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.Handle("/v1/", h)
 }
 
-func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) { h.mux.ServeHTTP(w, r) }
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	reqID := ResolveRequestID(r)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set(RequestIDHeader, reqID)
+	ctx := withRequestAuthState(WithRequestID(r.Context(), reqID))
+	req := r.WithContext(ctx)
+	if h.metrics == nil {
+		h.mux.ServeHTTP(w, req)
+		return
+	}
+	started := time.Now()
+	sw := &statusResponseWriter{ResponseWriter: w}
+	h.metrics.Add(metricAPIHTTPRequestsInFlight, 1)
+	completed := false
+	defer func() {
+		h.metrics.Add(metricAPIHTTPRequestsInFlight, -1)
+		status := sw.statusCode()
+		if !completed && !sw.wroteHeader {
+			status = http.StatusInternalServerError
+		}
+		h.recordHTTPMetrics(req, status, time.Since(started))
+	}()
+	h.mux.ServeHTTP(sw, req)
+	completed = true
+}
 
 func (h *Handler) routes() {
 	h.mux.HandleFunc("POST "+eventsPath, h.ingestEvent)
@@ -133,7 +180,7 @@ func (h *Handler) createEndpoint(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, r, appErr)
 		return
 	}
-	record, secret, err := h.service.CreateEndpoint(r.Context(), identity, requestMeta(r), CreateInput{
+	record, secret, err := h.service.CreateEndpoint(r.Context(), identity, h.requestMeta(r), CreateInput{
 		Name:        decoded.Name,
 		Description: decoded.Description,
 		URL:         decoded.URL,
@@ -208,7 +255,7 @@ func (h *Handler) patchEndpoint(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, r, appErr)
 		return
 	}
-	result, err := h.service.PatchEndpoint(r.Context(), identity, requestMeta(r), r.PathValue("endpoint_id"),
+	result, err := h.service.PatchEndpoint(r.Context(), identity, h.requestMeta(r), r.PathValue("endpoint_id"),
 		PatchInput(decoded), ifMatchHeader(r))
 	if err != nil {
 		h.writeError(w, r, err)
@@ -228,7 +275,7 @@ func (h *Handler) deleteEndpoint(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, r, insufficientScope())
 		return
 	}
-	if err := h.service.DeleteEndpoint(r.Context(), identity, requestMeta(r), r.PathValue("endpoint_id")); err != nil {
+	if err := h.service.DeleteEndpoint(r.Context(), identity, h.requestMeta(r), r.PathValue("endpoint_id")); err != nil {
 		h.writeError(w, r, err)
 		return
 	}
@@ -244,7 +291,7 @@ func (h *Handler) rotateSecret(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, r, insufficientScope())
 		return
 	}
-	record, secret, err := h.service.RotateSecret(r.Context(), identity, requestMeta(r),
+	record, secret, err := h.service.RotateSecret(r.Context(), identity, h.requestMeta(r),
 		r.PathValue("endpoint_id"), ifMatchHeader(r))
 	if err != nil {
 		h.writeError(w, r, err)
@@ -294,7 +341,7 @@ func (h *Handler) createSubscription(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, r, appErr)
 		return
 	}
-	record, created, err := h.service.CreateSubscription(r.Context(), identity, requestMeta(r),
+	record, created, err := h.service.CreateSubscription(r.Context(), identity, h.requestMeta(r),
 		r.PathValue("endpoint_id"), eventType)
 	if err != nil {
 		h.writeError(w, r, err)
@@ -317,7 +364,7 @@ func (h *Handler) deleteSubscription(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, r, insufficientScope())
 		return
 	}
-	record, _, err := h.service.DeactivateSubscription(r.Context(), identity, requestMeta(r),
+	record, _, err := h.service.DeactivateSubscription(r.Context(), identity, h.requestMeta(r),
 		r.PathValue("endpoint_id"), r.PathValue("subscription_id"))
 	if err != nil {
 		h.writeError(w, r, err)
@@ -384,7 +431,7 @@ func (h *Handler) putOrganizationSubscription(w http.ResponseWriter, r *http.Req
 		h.writeError(w, r, appErr)
 		return
 	}
-	result, err := h.service.PutOrganizationSubscription(r.Context(), identity, requestMeta(r),
+	result, err := h.service.PutOrganizationSubscription(r.Context(), identity, h.requestMeta(r),
 		OrganizationSubscriptionInput(decoded), ifMatchHeader(r))
 	if err != nil {
 		h.writeError(w, r, err)
@@ -408,7 +455,7 @@ func (h *Handler) cancelOrganizationSubscription(w http.ResponseWriter, r *http.
 		h.writeError(w, r, insufficientScope())
 		return
 	}
-	record, err := h.service.CancelOrganizationSubscription(r.Context(), identity, requestMeta(r))
+	record, err := h.service.CancelOrganizationSubscription(r.Context(), identity, h.requestMeta(r))
 	if err != nil {
 		h.writeError(w, r, err)
 		return
@@ -446,6 +493,7 @@ func (h *Handler) authenticate(w http.ResponseWriter, r *http.Request) (Identity
 			return Identity{}, apikey.Set{}, false
 		}
 	}
+	setAuthIdentity(r.Context(), identity)
 	w.Header().Set("Cache-Control", "no-store")
 	return identity, scopes, true
 }
@@ -457,6 +505,9 @@ func (h *Handler) authenticate(w http.ResponseWriter, r *http.Request) (Identity
 func (h *Handler) sameTenant(w http.ResponseWriter, r *http.Request, identity Identity) bool {
 	pathOrg := r.PathValue("organization_id")
 	if !canonicalUUID(pathOrg) || !canonicalUUID(identity.OrganizationID) || pathOrg != identity.OrganizationID {
+		if canonicalUUID(pathOrg) && canonicalUUID(identity.OrganizationID) && pathOrg != identity.OrganizationID {
+			h.logSecurityEvent(r, "security.cross_tenant_probe", http.StatusNotFound, "not_found", &identity)
+		}
 		h.writeError(w, r, notFound())
 		return false
 	}
@@ -532,9 +583,19 @@ type problem struct {
 func (h *Handler) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	var httpErr *HTTPError
 	if !errors.As(err, &httpErr) {
-		h.logger.Error("management request failed",
-			"method", r.Method, "path", r.URL.Path, "error_type", fmt.Sprintf("%T", err))
+		h.logger.ErrorContext(r.Context(), "management request failed",
+			"request_id", RequestIDFromContext(r.Context()),
+			"method", r.Method, "route", boundedRoutePattern(r), "error_type", fmt.Sprintf("%T", err))
 		httpErr = internalError()
+	}
+	switch httpErr.Status {
+	case http.StatusUnauthorized:
+		if h.metrics != nil {
+			h.metrics.Add(metricAPIAuthFailuresTotal, 1)
+		}
+		h.logSecurityEvent(r, "security.auth_failed", httpErr.Status, httpErr.Code, nil)
+	case http.StatusForbidden:
+		h.logSecurityEvent(r, "security.forbidden", httpErr.Status, httpErr.Code, authIdentityFromContext(r.Context()))
 	}
 	for name, value := range httpErr.Headers {
 		w.Header().Set(name, value)
@@ -562,16 +623,10 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 
 const maxUserAgentBytes = 512
 
-func requestMeta(r *http.Request) RequestMeta {
+func (h *Handler) requestMeta(r *http.Request) RequestMeta {
 	var meta RequestMeta
-	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-		if ip := net.ParseIP(host); ip != nil {
-			value := ip.String()
-			meta.IP = &value
-		}
-	} else if ip := net.ParseIP(r.RemoteAddr); ip != nil {
-		value := ip.String()
-		meta.IP = &value
+	if ip, ok := h.clientIP(r); ok {
+		meta.IP = &ip
 	}
 	if agent := truncateUTF8(r.UserAgent(), maxUserAgentBytes); agent != "" {
 		meta.UserAgent = &agent

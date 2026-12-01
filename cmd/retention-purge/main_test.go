@@ -87,4 +87,15 @@ func TestRunRejectsInvalidFlagsAndConfigFailures(t *testing.T) {
 	if code != exitFailure {
 		t.Fatalf("purge error exit = %d, want %d", code, exitFailure)
 	}
+
+	stderr.Reset()
+	code = run(nil, &stdout, &stderr, dependencies{
+		loadConfig: func() (config.Config, error) { return config.Config{}, nil },
+		loadLogLevel: func() (slog.Level, error) {
+			return 0, errors.New("HOOKFLOW_LOG_LEVEL must be one of debug, info, warn, error")
+		},
+	})
+	if code != exitFailure || !strings.Contains(stderr.String(), "load log level configuration") {
+		t.Fatalf("invalid log level exit=%d stderr=%q", code, stderr.String())
+	}
 }

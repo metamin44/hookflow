@@ -1,13 +1,79 @@
 package management
 
 import (
+	"container/list"
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/metamin44/hookflow/internal/modules/apikey"
 )
+
+const (
+	defaultLastUsedInterval   = 60 * time.Second
+	defaultLastUsedMaxEntries = 4096
+	lastUsedTouchTimeout      = time.Second
+)
+
+type lastUsedEntry struct {
+	keyID  string
+	seenAt time.Time
+}
+
+type lastUsedThrottle struct {
+	mu         sync.Mutex
+	interval   time.Duration
+	maxEntries int
+	entries    map[string]*list.Element
+	lru        *list.List
+}
+
+func newLastUsedThrottle(interval time.Duration, maxEntries int) *lastUsedThrottle {
+	if interval <= 0 {
+		return nil
+	}
+	if maxEntries <= 0 {
+		maxEntries = defaultLastUsedMaxEntries
+	}
+	return &lastUsedThrottle{
+		interval:   interval,
+		maxEntries: maxEntries,
+		entries:    make(map[string]*list.Element),
+		lru:        list.New(),
+	}
+}
+
+func (t *lastUsedThrottle) allow(keyID string, now time.Time) bool {
+	if t == nil || keyID == "" {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if elem, ok := t.entries[keyID]; ok {
+		entry := elem.Value.(*lastUsedEntry)
+		if now.Sub(entry.seenAt) < t.interval {
+			t.lru.MoveToFront(elem)
+			return false
+		}
+		entry.seenAt = now
+		t.lru.MoveToFront(elem)
+		return true
+	}
+	for len(t.entries) >= t.maxEntries {
+		oldest := t.lru.Back()
+		if oldest == nil {
+			break
+		}
+		t.lru.Remove(oldest)
+		delete(t.entries, oldest.Value.(*lastUsedEntry).keyID)
+	}
+	entry := &lastUsedEntry{keyID: keyID, seenAt: now}
+	t.entries[keyID] = t.lru.PushFront(entry)
+	return true
+}
 
 // Authenticator resolves a Bearer API key to a verified tenant identity.
 // It deliberately performs one Argon2id derivation for unknown prefixes and
@@ -18,10 +84,12 @@ type Authenticator struct {
 	keys     apikey.Querier
 	verifier *apikey.Verifier
 	cache    *positiveAuthCache
+	lastUsed *lastUsedThrottle
 	now      func() time.Time
 }
 
-// NewAuthenticator builds the authentication boundary with zero caching by default.
+// NewAuthenticator builds the authentication boundary with zero caching by default
+// and a bounded 60-second per-key last_used_at write throttle.
 func NewAuthenticator(keys apikey.Querier, verifier *apikey.Verifier) (*Authenticator, error) {
 	if keys == nil {
 		return nil, errors.New("management: api key store is required")
@@ -29,7 +97,34 @@ func NewAuthenticator(keys apikey.Querier, verifier *apikey.Verifier) (*Authenti
 	if verifier == nil {
 		return nil, errors.New("management: api key verifier is required")
 	}
-	return &Authenticator{keys: keys, verifier: verifier, now: time.Now}, nil
+	return &Authenticator{
+		keys:     keys,
+		verifier: verifier,
+		lastUsed: newLastUsedThrottle(defaultLastUsedInterval, defaultLastUsedMaxEntries),
+		now:      time.Now,
+	}, nil
+}
+
+// SetLastUsedThrottle overrides the in-memory last_used_at throttle bounds.
+// Passing interval <= 0 disables in-process last_used_at updates.
+func (a *Authenticator) SetLastUsedThrottle(interval time.Duration, maxEntries int) {
+	a.lastUsed = newLastUsedThrottle(interval, maxEntries)
+}
+
+func (a *Authenticator) recordLastUsed(ctx context.Context, organizationID, keyID string, now time.Time) {
+	if a == nil || a.lastUsed == nil || organizationID == "" || keyID == "" {
+		return
+	}
+	exec, ok := a.keys.(apikey.Execer)
+	if !ok {
+		return
+	}
+	if !a.lastUsed.allow(keyID, now) {
+		return
+	}
+	touchCtx, cancel := context.WithTimeout(ctx, lastUsedTouchTimeout)
+	defer cancel()
+	_ = apikey.TouchLastUsed(touchCtx, exec, organizationID, keyID, a.lastUsed.interval)
 }
 
 // EnablePositiveCache enables the explicitly opt-in, bounded, HMAC-keyed
@@ -58,6 +153,7 @@ func (a *Authenticator) Authenticate(ctx context.Context, authorization string) 
 	}
 	now := a.now()
 	if identity, scopes, hit := a.cache.get(token, now); hit {
+		a.recordLastUsed(ctx, identity.OrganizationID, identity.APIKeyID, now)
 		return identity, scopes, nil
 	}
 	prefix, err := apikey.ParseToken(token)
@@ -95,6 +191,7 @@ func (a *Authenticator) Authenticate(ctx context.Context, authorization string) 
 	// escalate to events:write and resolve to zero privileges.
 	scopes := apikey.Parse(record.Scopes)
 	a.cache.set(token, identity, scopes, now, record.ExpiresAt)
+	a.recordLastUsed(ctx, identity.OrganizationID, identity.APIKeyID, now)
 	return identity, scopes, nil
 }
 

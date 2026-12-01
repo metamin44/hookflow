@@ -41,6 +41,7 @@ type dependencies struct {
 	loadPublisher   func() (config.Publisher, error)
 	loadRabbitMQ    func() (config.RabbitMQ, error)
 	loadMetricsAddr func() (string, error)
+	loadLogLevel    func() (slog.Level, error)
 	newPool         func(context.Context, config.Database) (pool, error)
 	newRelay        func(context.Context, pool, config.Publisher, config.RabbitMQ, string, *slog.Logger, *observability.Metrics) (relayRuntime, error)
 	startMetrics    func(context.Context, string, *observability.Metrics, func(context.Context) error, *slog.Logger) (metricsServer, error)
@@ -57,7 +58,8 @@ func defaultDependencies() dependencies {
 	return dependencies{
 		loadConfig: config.Load, loadPublisher: config.LoadPublisher,
 		loadRabbitMQ: config.LoadRabbitMQ, loadMetricsAddr: config.LoadMetricsAddr,
-		newPool: func(ctx context.Context, cfg config.Database) (pool, error) { return database.NewPool(ctx, cfg) },
+		loadLogLevel: config.LoadLogLevel,
+		newPool:      func(ctx context.Context, cfg config.Database) (pool, error) { return database.NewPool(ctx, cfg) },
 		newRelay: func(ctx context.Context, db pool, cfg config.Publisher, rabbit config.RabbitMQ, processID string, logger *slog.Logger, metrics *observability.Metrics) (relayRuntime, error) {
 			store := outbox.NewStore(db.Raw(), logger)
 			session, err := publisher.NewSession(rabbit, cfg.ConfirmTimeout, logger, metrics)
@@ -143,7 +145,14 @@ func run(ctx context.Context, deps dependencies) (runErr error) {
 	if err != nil {
 		return fmt.Errorf("load metrics configuration: %w", err)
 	}
-	logger := slog.New(slog.NewJSONHandler(deps.logOutput, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	logLevel := slog.LevelInfo
+	if deps.loadLogLevel != nil {
+		logLevel, err = deps.loadLogLevel()
+		if err != nil {
+			return fmt.Errorf("load log level configuration: %w", err)
+		}
+	}
+	logger := slog.New(slog.NewJSONHandler(deps.logOutput, &slog.HandlerOptions{Level: logLevel}))
 	metrics := observability.New()
 	processID, err := id.NewV7()
 	if err != nil {
@@ -155,6 +164,15 @@ func run(ctx context.Context, deps dependencies) (runErr error) {
 	db, err := deps.newPool(startupCtx, cfg.Database)
 	if err != nil {
 		return fmt.Errorf("initialize PostgreSQL: %w", err)
+	}
+	if sp, ok := db.(interface{ Stat() *pgxpool.Stat }); ok {
+		metrics.RegisterDBPoolStats(func() observability.DBPoolStats {
+			stat := sp.Stat()
+			if stat == nil {
+				return nil
+			}
+			return stat
+		})
 	}
 	timeout := deps.shutdownTimeout
 	if timeout <= 0 {

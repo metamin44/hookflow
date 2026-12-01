@@ -64,6 +64,13 @@ func main() {
 }
 
 func parseOptions(args []string, getenv func(string) (string, bool)) (options, error) {
+	if rawMode, ok := getenv(config.EnvDeploymentMode); ok {
+		mode := strings.TrimSpace(rawMode)
+		if mode != "" && mode != string(config.ModeDevelopment) {
+			return options{}, fmt.Errorf("dev-keyring is restricted to development mode (%s=%q is not allowed)", config.EnvDeploymentMode, mode)
+		}
+	}
+
 	flags := flag.NewFlagSet("dev-keyring", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 
@@ -328,12 +335,24 @@ func writef(w io.Writer, format string, args ...any) {
 	_, _ = fmt.Fprintf(w, format, args...)
 }
 
-// validate uses the exact provider and allowlist validation the Worker performs
-// at startup, so success here means the same file will be accepted there.
-func validate(opts options) error {
-	provider, err := kek.NewFileProvider(opts.path, opts.kid, kek.FileOptions{AllowedKIDs: opts.allowedKIDs})
+type validatableProvider interface {
+	ValidateKIDs([]string) error
+	io.Closer
+}
+
+func validateWith(opts options, open func(string, string, kek.FileOptions) (validatableProvider, error)) error {
+	provider, err := open(opts.path, opts.kid, kek.FileOptions{AllowedKIDs: opts.allowedKIDs})
 	if err != nil {
 		return err
 	}
+	defer func() { _ = provider.Close() }()
 	return provider.ValidateKIDs(opts.allowedKIDs)
+}
+
+// validate uses the exact provider and allowlist validation the Worker performs
+// at startup, so success here means the same file will be accepted there.
+func validate(opts options) error {
+	return validateWith(opts, func(path, kid string, fileOpts kek.FileOptions) (validatableProvider, error) {
+		return kek.NewFileProvider(path, kid, fileOpts)
+	})
 }

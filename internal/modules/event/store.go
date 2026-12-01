@@ -22,8 +22,8 @@ type Querier interface {
 // original bytes without consulting the clock.
 const insertEventSQL = `
 INSERT INTO events
-    (id, organization_id, type, payload, destination_count, received_at, expires_at)
-VALUES ($1::uuid, $2::uuid, $3, $4::jsonb, $5, now(), now() + interval '90 days')
+    (id, organization_id, type, payload, destination_count, api_key_id, source_ip, received_at, expires_at)
+VALUES ($1::uuid, $2::uuid, $3, $4::jsonb, $5, $6::uuid, $7::inet, now(), now() + interval '90 days')
 RETURNING received_at`
 
 // AppendInsert queues the Event row inside the acceptance batch. The caller
@@ -31,6 +31,7 @@ RETURNING received_at`
 func AppendInsert(batch *pgx.Batch, record Record) {
 	batch.Queue(insertEventSQL,
 		record.ID, record.OrganizationID, record.Type, record.Payload, record.DestinationCount,
+		record.APIKeyID, record.SourceIP,
 	)
 }
 

@@ -75,4 +75,20 @@ func TestOperationalServerLivenessReadinessAndMetrics(t *testing.T) {
 		!strings.Contains(text, "hookflow_db_pool_acquired_conns 3") {
 		t.Fatalf("unexpected /metrics output:\n%s", text)
 	}
+
+	// 4. Unregistered root or subpath routes must return 404 (strict endpoint isolation).
+	for _, disallowed := range []string{"/", "/metrics/", "/metrics/extra", "/health/live/extra"} {
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, base+disallowed, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r2, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("GET %s: %v", disallowed, err)
+		}
+		_ = r2.Body.Close()
+		if r2.StatusCode != http.StatusNotFound {
+			t.Fatalf("GET %s = %d, want 404", disallowed, r2.StatusCode)
+		}
+	}
 }

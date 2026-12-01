@@ -288,3 +288,21 @@ func TestMigrationAndRuntimeTimeoutOverrides(t *testing.T) {
 		}
 	})
 }
+
+func TestPoolStatNilClosedSafetyAndIdempotentClose(t *testing.T) {
+	var nilPool *Pool
+	if got := nilPool.Stat(); got != nil {
+		t.Fatalf("(*Pool)(nil).Stat() = %v, want nil", got)
+	}
+	nilPool.Close()
+
+	emptyPool := &Pool{}
+	if got := emptyPool.Stat(); got != nil {
+		t.Fatalf("empty Pool.Stat() = %v, want nil", got)
+	}
+	emptyPool.Close()
+	emptyPool.Close()
+	if got := emptyPool.Stat(); got != nil {
+		t.Fatalf("closed Pool.Stat() = %v, want nil", got)
+	}
+}

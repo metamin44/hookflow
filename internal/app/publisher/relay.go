@@ -81,9 +81,8 @@ func NewRelay(opts Options) (*Relay, error) {
 	for _, name := range []string{
 		"hookflow_publisher_ready", "hookflow_publisher_in_flight",
 		"hookflow_publisher_claimed_total", "hookflow_publisher_confirmed_total",
-		"hookflow_publisher_returned_total", "hookflow_publisher_nacked_total",
-		"hookflow_publisher_unknown_total", "hookflow_publisher_reaped_total",
-		"hookflow_publisher_reconnect_total",
+		"hookflow_publisher_returned_total", "hookflow_publisher_unknown_total",
+		"hookflow_publisher_reaped_total", "hookflow_publisher_reconnect_total",
 	} {
 		metrics.Set(name, 0)
 	}

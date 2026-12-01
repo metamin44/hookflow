@@ -252,6 +252,81 @@ func TestParseOptionsDefaultsAndValidation(t *testing.T) {
 	}
 }
 
+func TestParseOptionsRejectsProductionAndUnknownDeploymentModes(t *testing.T) {
+	t.Parallel()
+
+	basePath := filepath.Join(t.TempDir(), "keyring.json")
+	for _, tc := range []struct {
+		name      string
+		mode      string
+		set       bool
+		wantError bool
+	}{
+		{name: "unset allowed", set: false, wantError: false},
+		{name: "empty allowed", mode: "", set: true, wantError: false},
+		{name: "development allowed", mode: "development", set: true, wantError: false},
+		{name: "production rejected", mode: "production", set: true, wantError: true},
+		{name: "staging rejected", mode: "staging", set: true, wantError: true},
+		{name: "uppercase PRODUCTION rejected", mode: "PRODUCTION", set: true, wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lookup := func(key string) (string, bool) {
+				if key == "HOOKFLOW_SECRET_KEYRING_PATH" {
+					return basePath, true
+				}
+				if key == "HOOKFLOW_DEPLOYMENT_MODE" && tc.set {
+					return tc.mode, true
+				}
+				return "", false
+			}
+			_, err := parseOptions(nil, lookup)
+			if tc.wantError && err == nil {
+				t.Fatalf("mode %q accepted, want fail-closed rejection", tc.mode)
+			}
+			if !tc.wantError && err != nil {
+				t.Fatalf("mode %q rejected unexpectedly: %v", tc.mode, err)
+			}
+		})
+	}
+}
+
+type fakeValidatableProvider struct {
+	validateErr error
+	closed      int
+}
+
+func (f *fakeValidatableProvider) ValidateKIDs([]string) error { return f.validateErr }
+func (f *fakeValidatableProvider) Close() error {
+	f.closed++
+	return nil
+}
+
+func TestValidateClosesProviderOnSuccessAndFailure(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name        string
+		validateErr error
+	}{
+		{name: "closes on valid keyring", validateErr: nil},
+		{name: "closes on validation failure", validateErr: errors.New("missing allowed kid")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fp := &fakeValidatableProvider{validateErr: tc.validateErr}
+			err := validateWith(options{path: "keyring.json", kid: "kek-1", allowedKIDs: []string{"kek-1"}},
+				func(string, string, kek.FileOptions) (validatableProvider, error) {
+					return fp, nil
+				})
+			if !errors.Is(err, tc.validateErr) {
+				t.Fatalf("validateWith error = %v, want %v", err, tc.validateErr)
+			}
+			if fp.closed != 1 {
+				t.Fatalf("provider Close() calls = %d, want 1", fp.closed)
+			}
+		})
+	}
+}
+
 // encodedKeyForKid returns the canonical key encodings stored in the ring so a
 // test can prove they never appear in tool output. It is never logged.
 func encodedKeyForKid(t *testing.T, path, kid string) string {

@@ -10,6 +10,8 @@ type Record struct {
 	Type             string
 	Payload          []byte
 	DestinationCount int
+	APIKeyID         *string
+	SourceIP         *string
 	ReceivedAt       time.Time
 }
 

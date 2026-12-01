@@ -77,10 +77,11 @@ type dependencies struct {
 	loadRecoveryConfig func() (config.Recovery, error)
 	loadRabbitMQ       func() (config.RabbitMQ, error)
 	loadMetricsAddr    func() (string, error)
+	loadLogLevel       func() (slog.Level, error)
 	newPool            func(context.Context, config.Database, int) (pool, error)
 	newProvider        func(config.DeliverySecurity) (kek.Provider, error)
-	newSweeper         func(pool, config.IdempotencySweep, *slog.Logger) component
-	newRecovery        func(pool, config.Recovery, *slog.Logger) component
+	newSweeper         func(pool, config.IdempotencySweep, *slog.Logger, *observability.Metrics) component
+	newRecovery        func(pool, config.Recovery, *slog.Logger, *observability.Metrics) component
 	newConsumer        func(context.Context, pool, config.DeliveryWorker, config.DeliverySecurity, kek.Provider, config.RabbitMQ, *slog.Logger, *observability.Metrics) (consumerComponent, error)
 	startMetrics       func(context.Context, string, *observability.Metrics, func(context.Context) error, *slog.Logger) (metricsServer, error)
 	logOutput          io.Writer
@@ -94,6 +95,7 @@ func defaultDependencies() dependencies {
 		loadDeliveryConfig: config.LoadDeliveryWorker, loadRecoveryConfig: config.LoadRecovery,
 		loadSecurityConfig: config.LoadDeliverySecurity,
 		loadRabbitMQ:       config.LoadRabbitMQ, loadMetricsAddr: config.LoadMetricsAddr,
+		loadLogLevel: config.LoadLogLevel,
 		newPool: func(ctx context.Context, cfg config.Database, size int) (pool, error) {
 			return database.NewPoolWithSize(ctx, cfg, size)
 		},
@@ -107,12 +109,14 @@ func defaultDependencies() dependencies {
 				AllowedProviders: security.AllowedProviders,
 			})
 		},
-		newSweeper: func(db pool, cfg config.IdempotencySweep, logger *slog.Logger) component {
-			return idempotency.NewSweeper(idempotency.NewPostgresStore(db.Raw()), idempotency.Options{
+		newSweeper: func(db pool, cfg config.IdempotencySweep, logger *slog.Logger, metrics *observability.Metrics) component {
+			sweeper := idempotency.NewSweeper(idempotency.NewPostgresStore(db.Raw()), idempotency.Options{
 				BatchSize: cfg.BatchSize, Interval: cfg.Interval, MaxBatchesPerTick: cfg.MaxBatchesPerTick,
 			}, logger)
+			sweeper.SetMetrics(metrics)
+			return sweeper
 		},
-		newRecovery: func(db pool, cfg config.Recovery, logger *slog.Logger) component {
+		newRecovery: func(db pool, cfg config.Recovery, logger *slog.Logger, metrics *observability.Metrics) component {
 			sweep, err := recovery.NewSweep(db.Raw(), recovery.Options{
 				Budget: recovery.Budget{
 					Total:  cfg.Total,
@@ -131,6 +135,7 @@ func defaultDependencies() dependencies {
 			if err != nil {
 				return &failedComponent{err: err}
 			}
+			scheduler.SetMetrics(metrics)
 			return scheduler
 		},
 		newConsumer: func(_ context.Context, db pool, cfg config.DeliveryWorker, security config.DeliverySecurity, provider kek.Provider, rabbit config.RabbitMQ, logger *slog.Logger, metrics *observability.Metrics) (consumerComponent, error) {
@@ -183,7 +188,14 @@ func isClosed(done <-chan struct{}) bool {
 	}
 }
 
-func closeWorkerResources(ctx context.Context, db pool, metrics metricsServer, consumer consumerComponent, consumerDone, componentsDone <-chan struct{}) error {
+func closeProvider(provider kek.Provider) error {
+	if closer, ok := provider.(io.Closer); ok {
+		return closer.Close()
+	}
+	return nil
+}
+
+func closeWorkerResources(ctx context.Context, db pool, metrics metricsServer, consumer consumerComponent, provider kek.Provider, consumerDone, componentsDone <-chan struct{}) error {
 	var closeErr error
 	if metrics != nil {
 		closeErr = errors.Join(closeErr, metrics.Close(ctx))
@@ -197,6 +209,8 @@ func closeWorkerResources(ctx context.Context, db pool, metrics metricsServer, c
 	if componentsDone != nil && !isClosed(componentsDone) {
 		return errors.Join(closeErr, errors.New("shutdown worker: PostgreSQL pool left open because a database-using component has not returned"))
 	}
+	// Close and zeroize the KEK provider only after active consumer work is quiescent.
+	closeErr = errors.Join(closeErr, closeProvider(provider))
 	closed := make(chan struct{})
 	go func() { db.Close(); close(closed) }()
 	select {
@@ -231,11 +245,13 @@ type runtimeSettings struct {
 	recovery    config.Recovery
 	rabbit      config.RabbitMQ
 	metricsAddr string
+	logLevel    slog.Level
 }
 
 func loadRuntimeSettings(deps dependencies) (runtimeSettings, error) {
 	var settings runtimeSettings
 	var err error
+	settings.logLevel = slog.LevelInfo
 	settings.recovery, err = deps.loadRecoveryConfig()
 	if err != nil {
 		return runtimeSettings{}, fmt.Errorf("load recovery configuration: %w", err)
@@ -247,6 +263,12 @@ func loadRuntimeSettings(deps dependencies) (runtimeSettings, error) {
 	settings.metricsAddr, err = deps.loadMetricsAddr()
 	if err != nil {
 		return runtimeSettings{}, fmt.Errorf("load metrics configuration: %w", err)
+	}
+	if deps.loadLogLevel != nil {
+		settings.logLevel, err = deps.loadLogLevel()
+		if err != nil {
+			return runtimeSettings{}, fmt.Errorf("load log level configuration: %w", err)
+		}
 	}
 	return settings, nil
 }
@@ -262,6 +284,7 @@ type processConfig struct {
 	recoveryCfg config.Recovery
 	rabbitCfg   config.RabbitMQ
 	metricsAddr string
+	logLevel    slog.Level
 }
 
 func loadProcessConfig(deps dependencies) (processConfig, error) {
@@ -285,9 +308,10 @@ func loadProcessConfig(deps dependencies) (processConfig, error) {
 	}
 	settings, err := loadRuntimeSettings(deps)
 	if err != nil {
+		_ = closeProvider(result.provider)
 		return processConfig{}, err
 	}
-	result.recoveryCfg, result.rabbitCfg, result.metricsAddr = settings.recovery, settings.rabbit, settings.metricsAddr
+	result.recoveryCfg, result.rabbitCfg, result.metricsAddr, result.logLevel = settings.recovery, settings.rabbit, settings.metricsAddr, settings.logLevel
 	return result, nil
 }
 
@@ -305,14 +329,24 @@ func run(ctx context.Context, deps dependencies) (runErr error) {
 	if err != nil {
 		return err
 	}
-	logger := slog.New(slog.NewJSONHandler(deps.logOutput, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	logger := slog.New(slog.NewJSONHandler(deps.logOutput, &slog.HandlerOptions{Level: startup.logLevel}))
 	metrics := observability.New()
 
 	startupCtx, cancelStartup := context.WithTimeout(ctx, startupTimeout)
 	defer cancelStartup()
 	db, err := deps.newPool(startupCtx, startup.cfg.Database, startup.deliveryCfg.PoolSize)
 	if err != nil {
+		_ = closeProvider(startup.provider)
 		return fmt.Errorf("initialize PostgreSQL: %w", err)
+	}
+	if sp, ok := db.(interface{ Stat() *pgxpool.Stat }); ok {
+		metrics.RegisterDBPoolStats(func() observability.DBPoolStats {
+			stat := sp.Stat()
+			if stat == nil {
+				return nil
+			}
+			return stat
+		})
 	}
 	timeout := effectiveShutdownTimeout(startup.deliveryCfg, startup.rabbitCfg, deps.shutdownTimeout)
 	var shutdownCtx context.Context
@@ -326,7 +360,7 @@ func run(ctx context.Context, deps dependencies) (runErr error) {
 			shutdownCtx, cancelShutdown = newShutdownContext(timeout)
 		}
 		defer cancelShutdown()
-		runErr = errors.Join(runErr, closeWorkerResources(shutdownCtx, db, metricsHandle, consumer, consumerDone, componentsDone))
+		runErr = errors.Join(runErr, closeWorkerResources(shutdownCtx, db, metricsHandle, consumer, startup.provider, consumerDone, componentsDone))
 	}()
 
 	consumer, err = deps.newConsumer(startupCtx, db, startup.deliveryCfg, startup.securityCfg, startup.provider, startup.rabbitCfg, logger, metrics)
@@ -339,8 +373,8 @@ func run(ctx context.Context, deps dependencies) (runErr error) {
 		return fmt.Errorf("start worker consumer: %w", err)
 	}
 	cancelStartup()
-	sweeper := deps.newSweeper(db, startup.workerCfg.IdempotencySweep, logger)
-	recoveryRunner := deps.newRecovery(db, startup.recoveryCfg, logger)
+	sweeper := deps.newSweeper(db, startup.workerCfg.IdempotencySweep, logger, metrics)
+	recoveryRunner := deps.newRecovery(db, startup.recoveryCfg, logger, metrics)
 	workerReadiness := func(probeCtx context.Context) error {
 		if metrics.Get("hookflow_worker_ready") != 1 {
 			return errors.New("worker consumer not ready")

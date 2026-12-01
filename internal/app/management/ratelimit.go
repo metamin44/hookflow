@@ -100,29 +100,11 @@ func (l *RateLimiter) EntryCounts() (preAuthIP, preAuthPrefix, orgIngest, orgMgm
 // CIDR, in which case the right-most untrusted X-Forwarded-For IP is returned.
 // Arbitrary X-Forwarded-For headers from untrusted peers are never trusted.
 func extractClientIP(r *http.Request, trustedProxies []netip.Prefix) string {
-	remote := parsePeerAddr(r.RemoteAddr)
-	if !remote.IsValid() {
+	addr := resolveClientIPAddr(r, trustedProxies)
+	if !addr.IsValid() {
 		return "unknown"
 	}
-	if len(trustedProxies) == 0 || !isTrustedProxy(remote, trustedProxies) {
-		return remote.String()
-	}
-	xff := r.Header.Get("X-Forwarded-For")
-	if strings.TrimSpace(xff) == "" {
-		return remote.String()
-	}
-	parts := strings.Split(xff, ",")
-	for i := len(parts) - 1; i >= 0; i-- {
-		candidate, err := netip.ParseAddr(strings.TrimSpace(parts[i]))
-		if err != nil {
-			break
-		}
-		candidate = candidate.Unmap()
-		if !isTrustedProxy(candidate, trustedProxies) {
-			return candidate.String()
-		}
-	}
-	return remote.String()
+	return addr.String()
 }
 
 func parsePeerAddr(remoteAddr string) netip.Addr {
@@ -131,7 +113,7 @@ func parsePeerAddr(remoteAddr string) netip.Addr {
 		host = h
 	}
 	addr, err := netip.ParseAddr(strings.TrimSpace(host))
-	if err != nil {
+	if err != nil || addr.Zone() != "" {
 		return netip.Addr{}
 	}
 	return addr.Unmap()

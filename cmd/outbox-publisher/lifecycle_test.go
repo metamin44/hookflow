@@ -233,3 +233,13 @@ func TestRunOperationalReadinessRequiresBrokerAndDatabase(t *testing.T) {
 		t.Fatal(testErr)
 	}
 }
+
+func TestRunPublisherRejectsInvalidLogLevel(t *testing.T) {
+	deps, _, _ := testDependencies(t)
+	deps.loadLogLevel = func() (slog.Level, error) {
+		return 0, errors.New("invalid log level")
+	}
+	if err := run(context.Background(), deps); err == nil || !strings.Contains(err.Error(), "load log level configuration") {
+		t.Fatalf("run() error = %v, want log level failure", err)
+	}
+}

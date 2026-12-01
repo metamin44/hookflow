@@ -28,13 +28,15 @@ const (
 )
 
 type dependencies struct {
-	loadConfig func() (config.Config, error)
-	runPurge   func(context.Context, config.Database, retention.Policy, *slog.Logger) (retention.BatchResult, error)
+	loadConfig   func() (config.Config, error)
+	loadLogLevel func() (slog.Level, error)
+	runPurge     func(context.Context, config.Database, retention.Policy, *slog.Logger) (retention.BatchResult, error)
 }
 
 func defaultDependencies() dependencies {
 	return dependencies{
-		loadConfig: config.Load,
+		loadConfig:   config.Load,
+		loadLogLevel: config.LoadLogLevel,
 		runPurge: func(ctx context.Context, dbCfg config.Database, policy retention.Policy, logger *slog.Logger) (retention.BatchResult, error) {
 			pool, err := database.NewPool(ctx, dbCfg)
 			if err != nil {
@@ -88,11 +90,19 @@ func run(args []string, stdout, stderr io.Writer, deps dependencies) int {
 		_, _ = fmt.Fprintf(stderr, "error: load database configuration: %v\n", err)
 		return exitFailure
 	}
+	logLevel := slog.LevelInfo
+	if deps.loadLogLevel != nil {
+		logLevel, err = deps.loadLogLevel()
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "error: load log level configuration: %v\n", err)
+			return exitFailure
+		}
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	logger := slog.New(slog.NewJSONHandler(stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	logger := slog.New(slog.NewJSONHandler(stderr, &slog.HandlerOptions{Level: logLevel}))
 	started := time.Now()
 	result, err := deps.runPurge(ctx, cfg.Database, policy, logger)
 	elapsed := time.Since(started)

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -23,6 +25,8 @@ import (
 type AcceptInput struct {
 	OrganizationID string
 	IdempotencyKey string
+	APIKeyID       string
+	SourceIP       string
 	Body           []byte
 }
 
@@ -105,7 +109,7 @@ func (s *Service) accept(
 	if err != nil {
 		return Result{}, fmt.Errorf("generate event id: %w", err)
 	}
-	batch, err := s.buildBatch(input.OrganizationID, resolution.RecordID, eventID, document, destinations, t)
+	batch, err := s.buildBatch(input, resolution.RecordID, eventID, document, destinations, t)
 	if err != nil {
 		return Result{}, err
 	}
@@ -172,13 +176,23 @@ func (s *Service) lockActiveOrganization(ctx context.Context, tx pgx.Tx, organiz
 // one Delivery and one Outbox row per matched destination — matching executeBatch
 // consumption order 1:1. Identifiers are application-generated UUIDv7.
 func (s *Service) buildBatch(
-	organizationID string,
+	input AcceptInput,
 	idempotencyRecordID string,
 	eventID string,
 	document event.Document,
 	destinations []event.Destination,
 	t time.Time,
 ) (*pgx.Batch, error) {
+	organizationID := input.OrganizationID
+	var apiKeyID *string
+	if trimmed := strings.TrimSpace(input.APIKeyID); trimmed != "" {
+		apiKeyID = &trimmed
+	}
+	var sourceIP *string
+	if addr, err := netip.ParseAddr(strings.TrimSpace(input.SourceIP)); err == nil && addr.IsValid() && addr.Zone() == "" {
+		canonical := addr.Unmap().String()
+		sourceIP = &canonical
+	}
 	batch := &pgx.Batch{}
 	event.AppendInsert(batch, event.Record{
 		ID:               eventID,
@@ -186,6 +200,8 @@ func (s *Service) buildBatch(
 		Type:             document.EventType,
 		Payload:          document.Payload,
 		DestinationCount: len(destinations),
+		APIKeyID:         apiKeyID,
+		SourceIP:         sourceIP,
 	})
 	idempotency.AppendLink(batch, idempotencyRecordID, eventID)
 	for _, destination := range destinations {

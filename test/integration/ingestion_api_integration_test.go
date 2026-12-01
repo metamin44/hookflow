@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"regexp"
 	"strings"
 	"testing"
@@ -86,7 +87,7 @@ func ingestionBodyOfSize(t *testing.T, eventType string, size int) []byte {
 
 func TestIngestionAPIAcceptReplayAndConflict(t *testing.T) {
 	f := newMgmtFixture(t, mgmtOptions{})
-	token, _ := f.createKey("ingest", apikey.ScopeEventsWrite, apikey.ScopeEndpointsWrite)
+	token, keyID := f.createKey("ingest", apikey.ScopeEventsWrite, apikey.ScopeEndpointsWrite)
 	endpoint := f.createEndpoint(token, `{"name":"api-ingest","url":"https://example.test/api-ingest"}`)
 	subscription := f.do(http.MethodPost, f.endpoint(endpoint.ID)+"/subscriptions", token, `{"event_type":"api.test"}`)
 	if subscription.status != http.StatusCreated {
@@ -122,20 +123,45 @@ func TestIngestionAPIAcceptReplayAndConflict(t *testing.T) {
 		t.Fatalf("received_at = %q, want UTC RFC 3339 seconds", accepted.ReceivedAt)
 	}
 
+	peerAddr, err := netip.ParseAddrPort(f.server.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("parse test server listener address %q: %v", f.server.Listener.Addr().String(), err)
+	}
+	wantSourceIP := peerAddr.Addr().Unmap().String()
+
 	var (
 		storedReceived time.Time
-		provenanceNull bool
+		storedAPIKeyID *string
+		storedSourceIP *string
+		headersNull    bool
+		occurredAtNull bool
 	)
 	if err := f.pool.QueryRow(context.Background(), `
 		SELECT received_at,
-		       (api_key_id IS NULL AND source_ip IS NULL AND headers IS NULL AND occurred_at IS NULL)
+		       api_key_id::text,
+		       host(source_ip),
+		       headers IS NULL,
+		       occurred_at IS NULL
 		  FROM events WHERE id = $1::uuid AND organization_id = $2::uuid`,
 		accepted.EventID, f.orgID,
-	).Scan(&storedReceived, &provenanceNull); err != nil {
+	).Scan(&storedReceived, &storedAPIKeyID, &storedSourceIP, &headersNull, &occurredAtNull); err != nil {
 		t.Fatalf("read accepted event: %v", err)
 	}
-	if !provenanceNull {
-		t.Error("ingestion populated provenance columns that must stay NULL")
+	if storedAPIKeyID == nil {
+		t.Errorf("stored api_key_id = <nil>, want %q", keyID)
+	} else if *storedAPIKeyID != keyID {
+		t.Errorf("stored api_key_id = %q, want %q", *storedAPIKeyID, keyID)
+	}
+	if storedSourceIP == nil {
+		t.Errorf("stored source_ip = <nil>, want %q", wantSourceIP)
+	} else if *storedSourceIP != wantSourceIP {
+		t.Errorf("stored source_ip = %q, want %q", *storedSourceIP, wantSourceIP)
+	}
+	if !headersNull {
+		t.Error("ingestion populated headers column that must stay NULL")
+	}
+	if !occurredAtNull {
+		t.Error("ingestion populated occurred_at column that must stay NULL")
 	}
 	if got, want := accepted.ReceivedAt, storedReceived.UTC().Format(time.RFC3339); got != want {
 		t.Errorf("response received_at %q != stored %q", got, want)

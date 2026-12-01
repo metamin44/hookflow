@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"iter"
 	"net/http"
+	"net/url"
 )
 
 // EndpointSubscription is one exact-match event-type routing rule attached to
@@ -20,6 +22,14 @@ type EndpointSubscription struct {
 // GET /v1/organizations/{org_id}/endpoints/{endpoint_id}/subscriptions.
 type EndpointSubscriptionList struct {
 	Subscriptions []EndpointSubscription `json:"subscriptions"`
+	NextCursor    string                 `json:"next_cursor,omitempty"`
+}
+
+// ListEndpointSubscriptionsOptions configures pagination for
+// GET /v1/organizations/{org_id}/endpoints/{endpoint_id}/subscriptions.
+type ListEndpointSubscriptionsOptions struct {
+	Cursor   string
+	PageSize int
 }
 
 // CreateEndpointSubscriptionResult is returned by
@@ -36,6 +46,14 @@ type CreateEndpointSubscriptionResult struct {
 // GET /v1/organizations/{organization_id}/endpoints/{endpoint_id}/subscriptions
 // (requires scope endpoints:read or endpoints:write).
 func (c *Client) ListEndpointSubscriptions(ctx context.Context, organizationID, endpointID string) (*EndpointSubscriptionList, error) {
+	return c.ListEndpointSubscriptionsPage(ctx, organizationID, endpointID, nil)
+}
+
+// ListEndpointSubscriptionsPage calls
+// GET /v1/organizations/{organization_id}/endpoints/{endpoint_id}/subscriptions
+// with optional keyset pagination parameters (requires scope endpoints:read or
+// endpoints:write).
+func (c *Client) ListEndpointSubscriptionsPage(ctx context.Context, organizationID, endpointID string, opts *ListEndpointSubscriptionsOptions) (*EndpointSubscriptionList, error) {
 	orgID, err := validatePathID("organization_id", organizationID)
 	if err != nil {
 		return nil, err
@@ -44,9 +62,14 @@ func (c *Client) ListEndpointSubscriptions(ctx context.Context, organizationID, 
 	if err != nil {
 		return nil, err
 	}
+	var query url.Values
+	if opts != nil {
+		query = buildPaginationQuery(opts.Cursor, opts.PageSize)
+	}
 	meta, err := c.do(ctx, requestSpec{
 		method:        http.MethodGet,
 		path:          "/v1/organizations/" + orgID + "/endpoints/" + epID + "/subscriptions",
+		query:         query,
 		authenticated: true,
 	})
 	if err != nil {
@@ -57,6 +80,32 @@ func (c *Client) ListEndpointSubscriptions(ctx context.Context, organizationID, 
 		return nil, err
 	}
 	return &out, nil
+}
+
+// EndpointSubscriptionsIter iterates through all routing rules for endpointID.
+func (c *Client) EndpointSubscriptionsIter(ctx context.Context, organizationID, endpointID string, opts *ListEndpointSubscriptionsOptions) iter.Seq2[EndpointSubscription, error] {
+	return func(yield func(EndpointSubscription, error) bool) {
+		var pageOpts ListEndpointSubscriptionsOptions
+		if opts != nil {
+			pageOpts = *opts
+		}
+		for {
+			page, err := c.ListEndpointSubscriptionsPage(ctx, organizationID, endpointID, &pageOpts)
+			if err != nil {
+				yield(EndpointSubscription{}, err)
+				return
+			}
+			for _, item := range page.Subscriptions {
+				if !yield(item, nil) {
+					return
+				}
+			}
+			if page.NextCursor == "" {
+				return
+			}
+			pageOpts.Cursor = page.NextCursor
+		}
+	}
 }
 
 // CreateEndpointSubscription calls

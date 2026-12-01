@@ -13,8 +13,18 @@ import (
 	"github.com/metamin44/hookflow/internal/platform/secrets"
 )
 
-// maxCursorBytes bounds the opaque cursor before decoding.
-const maxCursorBytes = 2048
+const (
+	// maxCursorBytes bounds the opaque cursor before decoding.
+	maxCursorBytes = 2048
+
+	managementListDefaultPageSize = 100
+	managementListMaxPageSize     = 100
+)
+
+var managementListFilterKeys = map[string]bool{
+	"cursor":    true,
+	"page_size": true,
+}
 
 var eventFilterKeys = map[string]bool{
 	"type":          true,
@@ -26,6 +36,7 @@ var eventFilterKeys = map[string]bool{
 }
 
 var deliveryFilterKeys = map[string]bool{
+	"event_id":     true,
 	"endpoint_id":  true,
 	"state":        true,
 	"created_from": true,
@@ -78,6 +89,9 @@ func decodeDeliveryListQuery(values url.Values) (DeliveryListQuery, *HTTPError) 
 		return query, appErr
 	}
 	var appErr *HTTPError
+	if query.EventID, appErr = decodeUUIDFilter(values, "event_id"); appErr != nil {
+		return query, appErr
+	}
 	if query.EndpointID, appErr = decodeUUIDFilter(values, "endpoint_id"); appErr != nil {
 		return query, appErr
 	}
@@ -114,6 +128,21 @@ func decodeAttemptListQuery(values url.Values) (string, int, *HTTPError) {
 		return "", 0, appErr
 	}
 	pageSize, appErr := decodePageSize(values)
+	if appErr != nil {
+		return "", 0, appErr
+	}
+	return cursor, pageSize, nil
+}
+
+func decodeManagementListQuery(values url.Values) (string, int, *HTTPError) {
+	if appErr := validateQueryKeys(values, managementListFilterKeys); appErr != nil {
+		return "", 0, appErr
+	}
+	cursor, appErr := decodeCursorFilter(values)
+	if appErr != nil {
+		return "", 0, appErr
+	}
+	pageSize, appErr := decodePageSizeWithDefault(values, managementListDefaultPageSize, managementListMaxPageSize)
 	if appErr != nil {
 		return "", 0, appErr
 	}
@@ -184,12 +213,16 @@ func decodeCursorFilter(values url.Values) (string, *HTTPError) {
 }
 
 func decodePageSize(values url.Values) (int, *HTTPError) {
+	return decodePageSizeWithDefault(values, history.DefaultPageSize, history.MaxPageSize)
+}
+
+func decodePageSizeWithDefault(values url.Values, defaultSize, maxSize int) (int, *HTTPError) {
 	if !values.Has("page_size") {
-		return history.DefaultPageSize, nil
+		return defaultSize, nil
 	}
 	value := values.Get("page_size")
 	size, err := strconv.Atoi(value)
-	if err != nil || size < 1 || size > history.MaxPageSize {
+	if err != nil || size < 1 || size > maxSize {
 		return 0, fieldRejection("page_size", "invalid_page_size",
 			"page_size must be an integer between 1 and 100")
 	}

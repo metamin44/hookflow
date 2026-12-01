@@ -88,6 +88,7 @@ type RetryDeliveryResult struct {
 
 // ListDeliveriesOptions filters GET /v1/deliveries.
 type ListDeliveriesOptions struct {
+	EventID     string
 	EndpointID  string
 	State       string
 	CreatedFrom *time.Time
@@ -125,6 +126,9 @@ func buildDeliveryListQuery(opts *ListDeliveriesOptions) url.Values {
 	query := url.Values{}
 	if opts == nil {
 		return query
+	}
+	if opts.EventID != "" {
+		query.Set("event_id", opts.EventID)
 	}
 	if opts.EndpointID != "" {
 		query.Set("endpoint_id", opts.EndpointID)

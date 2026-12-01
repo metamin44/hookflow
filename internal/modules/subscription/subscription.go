@@ -65,13 +65,53 @@ func List(ctx context.Context, q Querier, organizationID, endpointID string) ([]
 	const query = `SELECT ` + columns + `
 		FROM endpoint_subscriptions
 		WHERE organization_id = $1::uuid AND endpoint_id = $2::uuid
-		ORDER BY event_type`
+		ORDER BY event_type ASC, id ASC`
 	rows, err := q.Query(ctx, query, organizationID, endpointID)
 	if err != nil {
 		return nil, fmt.Errorf("list subscriptions: %w", err)
 	}
+	return readRecords(rows, 8)
+}
+
+// ListPage returns one (event_type, id)-ordered page of routing rules for one
+// endpoint and whether more rows remain.
+func ListPage(ctx context.Context, q Querier, organizationID, endpointID, afterEventType, afterID string, limit int) ([]Record, bool, error) {
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if afterID != "" {
+		const query = `SELECT ` + columns + `
+			FROM endpoint_subscriptions
+			WHERE organization_id = $1::uuid AND endpoint_id = $2::uuid
+			  AND (event_type, id) > ($3::text, $4::uuid)
+			ORDER BY event_type ASC, id ASC
+			LIMIT $5`
+		rows, err = q.Query(ctx, query, organizationID, endpointID, afterEventType, afterID, limit+1)
+	} else {
+		const query = `SELECT ` + columns + `
+			FROM endpoint_subscriptions
+			WHERE organization_id = $1::uuid AND endpoint_id = $2::uuid
+			ORDER BY event_type ASC, id ASC
+			LIMIT $3`
+		rows, err = q.Query(ctx, query, organizationID, endpointID, limit+1)
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("list subscriptions: %w", err)
+	}
+	records, err := readRecords(rows, limit+1)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(records) > limit {
+		return records[:limit], true, nil
+	}
+	return records, false, nil
+}
+
+func readRecords(rows pgx.Rows, capHint int) ([]Record, error) {
 	defer rows.Close()
-	records := make([]Record, 0, 8)
+	records := make([]Record, 0, capHint)
 	for rows.Next() {
 		record, scanErr := scanRecord(rows)
 		if scanErr != nil {

@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/metamin44/hookflow/internal/modules/audit"
+	"github.com/metamin44/hookflow/internal/modules/history"
 	"github.com/metamin44/hookflow/internal/modules/organization"
 	"github.com/metamin44/hookflow/internal/modules/orgsubscription"
 )
@@ -44,10 +45,61 @@ func (s *Service) GetOrganizationSubscription(ctx context.Context, organizationI
 	return record, nil
 }
 
+// OrganizationSubscriptionListResult is one newest-first organization
+// subscription page and its continuation cursor.
+type OrganizationSubscriptionListResult struct {
+	Subscriptions []orgsubscription.Record
+	NextCursor    string
+}
+
 // ListOrganizationSubscriptions returns every period newest first, including
 // canceled history.
 func (s *Service) ListOrganizationSubscriptions(ctx context.Context, organizationID string) ([]orgsubscription.Record, error) {
 	return orgsubscription.List(ctx, s.pool, organizationID)
+}
+
+// ListOrganizationSubscriptionsPage returns one bounded, newest-first page of
+// organization subscription periods.
+func (s *Service) ListOrganizationSubscriptionsPage(ctx context.Context, organizationID, cursor string, pageSizeValue int, cursorKey []byte) (OrganizationSubscriptionListResult, error) {
+	pageSize, appErr := managementPageSizeOf(pageSizeValue)
+	if appErr != nil {
+		return OrganizationSubscriptionListResult{}, appErr
+	}
+	codec, appErr := cursorCodec(cursorKey)
+	if appErr != nil {
+		return OrganizationSubscriptionListResult{}, appErr
+	}
+	after, appErr := decodePosition(codec, cursor, history.CursorOrganizationSubscriptions, organizationID, "", "")
+	if appErr != nil {
+		return OrganizationSubscriptionListResult{}, appErr
+	}
+	var (
+		afterTime *time.Time
+		afterID   string
+	)
+	if after != nil {
+		afterTime = &after.Time
+		afterID = after.ID
+	}
+	records, hasMore, err := orgsubscription.ListPage(ctx, s.pool, organizationID, afterTime, afterID, pageSize)
+	if err != nil {
+		return OrganizationSubscriptionListResult{}, err
+	}
+	result := OrganizationSubscriptionListResult{Subscriptions: records}
+	if hasMore {
+		last := records[len(records)-1]
+		nextCursor, err := codec.Encode(history.Cursor{
+			Kind:           history.CursorOrganizationSubscriptions,
+			OrganizationID: organizationID,
+			Time:           last.CreatedAt.UTC(),
+			ID:             last.ID,
+		})
+		if err != nil {
+			return OrganizationSubscriptionListResult{}, internalError()
+		}
+		result.NextCursor = nextCursor
+	}
+	return result, nil
 }
 
 // PutOrganizationSubscription creates the first open period or fully replaces

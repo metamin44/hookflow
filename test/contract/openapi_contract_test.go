@@ -254,8 +254,70 @@ func TestOpenAPIStructureRefsAndLiveRouterParity(t *testing.T) {
 	// Verify outbound webhook documentation headers match server constants.
 	verifyOutboundWebhookSpec(t, doc)
 
+	// Verify Phase 16A pagination, filtering, and total endpoint cap parity.
+	verifyPhase16APaginationAndCapSpec(t, doc)
+
 	// Verify Go domain struct JSON tags match OpenAPI schema properties (zero drift).
 	verifySchemaFieldParity(t, doc.Components["schemas"])
+}
+
+func verifyPhase16APaginationAndCapSpec(t *testing.T, doc openAPIDoc) {
+	t.Helper()
+	params := doc.Components["parameters"]
+	pageSize, ok := params["PageSizeQuery"].(map[string]any)
+	if !ok {
+		t.Fatal("OpenAPI missing PageSizeQuery parameter")
+	}
+	if schema, _ := pageSize["schema"].(map[string]any); schema["default"] != 50 || schema["maximum"] != 100 {
+		t.Fatalf("PageSizeQuery schema = %#v, want default=50 maximum=100", pageSize["schema"])
+	}
+	mgmtPageSize, ok := params["ManagementPageSizeQuery"].(map[string]any)
+	if !ok {
+		t.Fatal("OpenAPI missing ManagementPageSizeQuery parameter")
+	}
+	if schema, _ := mgmtPageSize["schema"].(map[string]any); schema["default"] != 100 || schema["maximum"] != 100 {
+		t.Fatalf("ManagementPageSizeQuery schema = %#v, want default=100 maximum=100", mgmtPageSize["schema"])
+	}
+
+	listDeliveries := doc.Paths["/v1/deliveries"]["get"].(map[string]any)
+	hasEventID := false
+	for _, rawParam := range listDeliveries["parameters"].([]any) {
+		if m, ok := rawParam.(map[string]any); ok && m["name"] == "event_id" {
+			hasEventID = true
+		}
+	}
+	if !hasEventID {
+		t.Fatal("OpenAPI GET /v1/deliveries missing event_id query parameter")
+	}
+
+	for _, path := range []string{
+		"/v1/organizations/{organization_id}/endpoints",
+		"/v1/organizations/{organization_id}/endpoints/{endpoint_id}/subscriptions",
+		"/v1/organizations/{organization_id}/subscriptions",
+	} {
+		op := doc.Paths[path]["get"].(map[string]any)
+		var refs []string
+		for _, rawParam := range op["parameters"].([]any) {
+			if m, ok := rawParam.(map[string]any); ok {
+				if ref, ok := m["$ref"].(string); ok {
+					refs = append(refs, ref)
+				}
+			}
+		}
+		if !slices.Contains(refs, "#/components/parameters/CursorQuery") ||
+			!slices.Contains(refs, "#/components/parameters/ManagementPageSizeQuery") {
+			t.Fatalf("%s missing pagination parameter refs: %v", path, refs)
+		}
+		if _, has400 := op["responses"].(map[string]any)["400"]; !has400 {
+			t.Fatalf("%s missing 400 response", path)
+		}
+	}
+
+	createEp := doc.Paths["/v1/organizations/{organization_id}/endpoints"]["post"].(map[string]any)
+	resp409 := createEp["responses"].(map[string]any)["409"].(map[string]any)
+	if desc, _ := resp409["description"].(string); !strings.Contains(desc, "total_endpoint_cap") {
+		t.Fatalf("createEndpoint 409 description = %q, want mention of total_endpoint_cap", desc)
+	}
 }
 
 func verifyOperationMetadata(t *testing.T, method, pathTemplate string, op map[string]any) {
@@ -341,8 +403,12 @@ func verifySchemaFieldParity(t *testing.T, schemas map[string]any) {
 		goType     reflect.Type
 	}{
 		{"Endpoint", reflect.TypeOf(endpoint.Representation{})},
+		{"EndpointListResponse", reflect.TypeOf(hookflow.EndpointList{})},
 		{"EndpointSubscription", reflect.TypeOf(subscription.Representation{})},
+		{"EndpointSubscriptionListResponse", reflect.TypeOf(hookflow.EndpointSubscriptionList{})},
 		{"OrganizationSubscription", reflect.TypeOf(orgsubscription.Representation{})},
+		{"OrganizationSubscriptionListResponse", reflect.TypeOf(hookflow.OrganizationSubscriptionList{})},
+		{"DeliveryListResponse", reflect.TypeOf(hookflow.DeliveryList{})},
 		{"EventSummary", reflect.TypeOf(history.EventSummary{})},
 		{"EventDetail", reflect.TypeOf(history.EventDetail{})},
 		{"DeliverySummary", reflect.TypeOf(history.DeliverySummary{})},

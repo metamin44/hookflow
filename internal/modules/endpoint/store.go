@@ -60,13 +60,53 @@ func List(ctx context.Context, q Querier, organizationID string) ([]Record, erro
 	const query = `SELECT ` + columns + `
 		FROM endpoints
 		WHERE organization_id = $1::uuid AND deleted_at IS NULL
-		ORDER BY name, id`
+		ORDER BY name ASC, id ASC`
 	rows, err := q.Query(ctx, query, organizationID)
 	if err != nil {
 		return nil, fmt.Errorf("list endpoints: %w", err)
 	}
+	return readRecords(rows, 8)
+}
+
+// ListPage returns one (name, id)-ordered page of live endpoints and whether
+// more rows remain.
+func ListPage(ctx context.Context, q Querier, organizationID, afterName, afterID string, limit int) ([]Record, bool, error) {
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if afterID != "" {
+		const query = `SELECT ` + columns + `
+			FROM endpoints
+			WHERE organization_id = $1::uuid AND deleted_at IS NULL
+			  AND (name, id) > ($2::text, $3::uuid)
+			ORDER BY name ASC, id ASC
+			LIMIT $4`
+		rows, err = q.Query(ctx, query, organizationID, afterName, afterID, limit+1)
+	} else {
+		const query = `SELECT ` + columns + `
+			FROM endpoints
+			WHERE organization_id = $1::uuid AND deleted_at IS NULL
+			ORDER BY name ASC, id ASC
+			LIMIT $2`
+		rows, err = q.Query(ctx, query, organizationID, limit+1)
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("list endpoints: %w", err)
+	}
+	records, err := readRecords(rows, limit+1)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(records) > limit {
+		return records[:limit], true, nil
+	}
+	return records, false, nil
+}
+
+func readRecords(rows pgx.Rows, capHint int) ([]Record, error) {
 	defer rows.Close()
-	records := make([]Record, 0, 8)
+	records := make([]Record, 0, capHint)
 	for rows.Next() {
 		record, scanErr := scanRecord(rows)
 		if scanErr != nil {
@@ -83,11 +123,23 @@ func List(ctx context.Context, q Querier, organizationID string) ([]Record, erro
 // CountActive counts the live, enabled endpoints under the caller's
 // organization lock.
 func CountActive(ctx context.Context, q Querier, organizationID string) (int, error) {
-	const query = `SELECT count(*) FROM endpoints
-		WHERE organization_id = $1::uuid AND deleted_at IS NULL AND status = 'active'`
+	return countByQuery(ctx, q, `SELECT count(*) FROM endpoints
+		WHERE organization_id = $1::uuid AND deleted_at IS NULL AND status = 'active'`,
+		"count active endpoints", organizationID)
+}
+
+// CountLive counts all non-soft-deleted endpoints (active and paused) under
+// the caller's organization lock.
+func CountLive(ctx context.Context, q Querier, organizationID string) (int, error) {
+	return countByQuery(ctx, q, `SELECT count(*) FROM endpoints
+		WHERE organization_id = $1::uuid AND deleted_at IS NULL`,
+		"count live endpoints", organizationID)
+}
+
+func countByQuery(ctx context.Context, q Querier, query, label, organizationID string) (int, error) {
 	var count int
 	if err := q.QueryRow(ctx, query, organizationID).Scan(&count); err != nil {
-		return 0, fmt.Errorf("count active endpoints: %w", err)
+		return 0, fmt.Errorf("%s: %w", label, err)
 	}
 	return count, nil
 }

@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"iter"
 	"net/http"
+	"net/url"
 	"time"
 )
 
@@ -65,6 +67,14 @@ type PutOrganizationSubscriptionResult struct {
 // GET /v1/organizations/{org_id}/subscriptions.
 type OrganizationSubscriptionList struct {
 	Subscriptions []OrganizationSubscription `json:"subscriptions"`
+	NextCursor    string                     `json:"next_cursor,omitempty"`
+}
+
+// ListOrganizationSubscriptionsOptions configures pagination for
+// GET /v1/organizations/{org_id}/subscriptions.
+type ListOrganizationSubscriptionsOptions struct {
+	Cursor   string
+	PageSize int
 }
 
 // GetOrganizationSubscription calls GET /v1/organizations/{organization_id}/subscription
@@ -155,13 +165,25 @@ func (c *Client) CancelOrganizationSubscription(ctx context.Context, organizatio
 // ListOrganizationSubscriptions calls GET /v1/organizations/{organization_id}/subscriptions
 // (requires scope billing:read or billing:write).
 func (c *Client) ListOrganizationSubscriptions(ctx context.Context, organizationID string) (*OrganizationSubscriptionList, error) {
+	return c.ListOrganizationSubscriptionsPage(ctx, organizationID, nil)
+}
+
+// ListOrganizationSubscriptionsPage calls
+// GET /v1/organizations/{organization_id}/subscriptions with optional keyset
+// pagination parameters (requires scope billing:read or billing:write).
+func (c *Client) ListOrganizationSubscriptionsPage(ctx context.Context, organizationID string, opts *ListOrganizationSubscriptionsOptions) (*OrganizationSubscriptionList, error) {
 	orgID, err := validatePathID("organization_id", organizationID)
 	if err != nil {
 		return nil, err
 	}
+	var query url.Values
+	if opts != nil {
+		query = buildPaginationQuery(opts.Cursor, opts.PageSize)
+	}
 	meta, err := c.do(ctx, requestSpec{
 		method:        http.MethodGet,
 		path:          "/v1/organizations/" + orgID + "/subscriptions",
+		query:         query,
 		authenticated: true,
 	})
 	if err != nil {
@@ -172,4 +194,31 @@ func (c *Client) ListOrganizationSubscriptions(ctx context.Context, organization
 		return nil, err
 	}
 	return &out, nil
+}
+
+// OrganizationSubscriptionsIter iterates newest-first through all subscription
+// periods for organizationID.
+func (c *Client) OrganizationSubscriptionsIter(ctx context.Context, organizationID string, opts *ListOrganizationSubscriptionsOptions) iter.Seq2[OrganizationSubscription, error] {
+	return func(yield func(OrganizationSubscription, error) bool) {
+		var pageOpts ListOrganizationSubscriptionsOptions
+		if opts != nil {
+			pageOpts = *opts
+		}
+		for {
+			page, err := c.ListOrganizationSubscriptionsPage(ctx, organizationID, &pageOpts)
+			if err != nil {
+				yield(OrganizationSubscription{}, err)
+				return
+			}
+			for _, item := range page.Subscriptions {
+				if !yield(item, nil) {
+					return
+				}
+			}
+			if page.NextCursor == "" {
+				return
+			}
+			pageOpts.Cursor = page.NextCursor
+		}
+	}
 }

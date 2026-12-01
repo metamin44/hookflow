@@ -746,6 +746,201 @@ func TestDeliveryHistoryPaginationAndCursorSafety(t *testing.T) {
 	}
 }
 
+func TestDeliveryListEventIDFilterOver100AndIsolation(t *testing.T) {
+	f := newMgmtFixture(t, mgmtOptions{})
+	token := f.historyToken()
+	f.cleanupOrgRows(f.orgID)
+
+	otherOrg := "e16a0000-0000-4000-8000-000000000002"
+	if _, err := f.pool.Exec(t.Context(),
+		`INSERT INTO organizations (id, name, status) VALUES ($1::uuid, $2, 'active')`,
+		otherOrg, "other-"+otherOrg,
+	); err != nil {
+		t.Fatalf("insert second organization: %v", err)
+	}
+	f.cleanupSecondOrg(otherOrg)
+
+	targetEpID := "e16a0001-0000-4000-8000-000000000001"
+	foreignEpID := "e16a0001-0000-4000-8000-000000000002"
+	f.seedEndpoint(f.orgID, targetEpID, "ep-target")
+	f.seedEndpoint(otherOrg, foreignEpID, "ep-foreign")
+
+	targetEventID := "e16a0002-0000-4000-8000-000000000001"
+	otherEventID := "e16a0002-0000-4000-8000-000000000002"
+	foreignEventID := "e16a0002-0000-4000-8000-000000000003"
+	f.seedEvent(f.orgID, targetEventID, "order.created", historyBase, `{"n":105}`, 1)
+	f.seedEvent(f.orgID, otherEventID, "order.updated", historyBase.Add(time.Minute), `{"n":1}`, 1)
+	f.seedEvent(otherOrg, foreignEventID, "order.created", historyBase.Add(2*time.Minute), `{"n":1}`, 1)
+
+	expectedOrder := make([]string, 0, 105)
+	for i := 1; i <= 105; i++ {
+		delID := "e16a0003-0000-4000-8000-" + phase16AHex12(i)
+		createdAt := historyBase.Add(time.Duration(i) * time.Second)
+		if i == 52 || i == 53 {
+			// Share CreatedAt to verify deterministic (created_at DESC, id DESC) tie-breaking.
+			createdAt = historyBase.Add(52 * time.Second)
+		}
+		var parentID *string
+		if i > 1 {
+			prev := "e16a0003-0000-4000-8000-" + phase16AHex12(i-1)
+			parentID = &prev
+		}
+		completedAt := createdAt.Add(time.Millisecond)
+		f.seedDelivery(f.orgID, seedDelivery{
+			ID:           delID,
+			EventID:      targetEventID,
+			EndpointID:   targetEpID,
+			State:        "succeeded",
+			CreatedAt:    createdAt,
+			AttemptCount: 1,
+			CompletedAt:  &completedAt,
+			Generation:   i,
+			ParentID:     parentID,
+		})
+	}
+	for i := 105; i >= 1; i-- {
+		expectedOrder = append(expectedOrder, "e16a0003-0000-4000-8000-"+phase16AHex12(i))
+	}
+
+	otherDelID := "e16a0004-0000-4000-8000-000000000001"
+	otherCompletedAt := historyBase.Add(2 * time.Minute)
+	f.seedDelivery(f.orgID, seedDelivery{
+		ID:           otherDelID,
+		EventID:      otherEventID,
+		EndpointID:   targetEpID,
+		State:        "succeeded",
+		CreatedAt:    historyBase.Add(time.Minute),
+		AttemptCount: 1,
+		CompletedAt:  &otherCompletedAt,
+		Generation:   1,
+	})
+
+	foreignDelID := "e16a0005-0000-4000-8000-000000000001"
+	foreignCompletedAt := historyBase.Add(3 * time.Minute)
+	f.seedDelivery(otherOrg, seedDelivery{
+		ID:           foreignDelID,
+		EventID:      foreignEventID,
+		EndpointID:   foreignEpID,
+		State:        "succeeded",
+		CreatedAt:    historyBase.Add(2 * time.Minute),
+		AttemptCount: 1,
+		CompletedAt:  &foreignCompletedAt,
+		Generation:   1,
+	})
+
+	type eventDetailDoc struct {
+		ID                  string `json:"id"`
+		DeliveriesTruncated bool   `json:"deliveries_truncated"`
+		Deliveries          []struct {
+			ID string `json:"id"`
+		} `json:"deliveries"`
+	}
+	type deliveriesFilterPage struct {
+		Deliveries []struct {
+			ID      string `json:"id"`
+			EventID string `json:"event_id"`
+		} `json:"deliveries"`
+		NextCursor string `json:"next_cursor"`
+	}
+
+	detailReply := f.do(http.MethodGet, "/v1/events/"+targetEventID, token, "")
+	wantStatus(t, detailReply, http.StatusOK, "get event detail over 100 deliveries")
+	detail := decodeMgmt[eventDetailDoc](t, detailReply)
+	if len(detail.Deliveries) != 100 || !detail.DeliveriesTruncated {
+		t.Fatalf("event detail = %d deliveries truncated=%v, want 100 truncated=true",
+			len(detail.Deliveries), detail.DeliveriesTruncated)
+	}
+
+	collectAll := func(pageSizeQuery string) ([]string, string) {
+		var collected []string
+		seen := make(map[string]struct{}, 105)
+		cursor := ""
+		firstCursor := ""
+		for page := 1; ; page++ {
+			path := "/v1/deliveries?event_id=" + targetEventID
+			if pageSizeQuery != "" {
+				path += "&page_size=" + pageSizeQuery
+			}
+			if cursor != "" {
+				path += "&cursor=" + cursor
+			}
+			reply := f.do(http.MethodGet, path, token, "")
+			wantStatus(t, reply, http.StatusOK, "list deliveries by event_id")
+			doc := decodeMgmt[deliveriesFilterPage](t, reply)
+			for _, row := range doc.Deliveries {
+				if row.EventID != targetEventID {
+					t.Fatalf("delivery %s has event_id %s, want %s", row.ID, row.EventID, targetEventID)
+				}
+				if _, dup := seen[row.ID]; dup {
+					t.Fatalf("duplicate delivery %s across pages", row.ID)
+				}
+				seen[row.ID] = struct{}{}
+				collected = append(collected, row.ID)
+			}
+			if firstCursor == "" {
+				firstCursor = doc.NextCursor
+			}
+			if doc.NextCursor == "" {
+				break
+			}
+			if page > 10 {
+				t.Fatalf("exceeded expected page bound")
+			}
+			cursor = doc.NextCursor
+		}
+		return collected, firstCursor
+	}
+
+	defaultIDs, _ := collectAll("")
+	pagedIDs, page40Cursor := collectAll("40")
+	for label, got := range map[string][]string{"default": defaultIDs, "page_size=40": pagedIDs} {
+		if len(got) != 105 {
+			t.Fatalf("%s collected %d deliveries, want 105", label, len(got))
+		}
+		for i := range expectedOrder {
+			if got[i] != expectedOrder[i] {
+				t.Fatalf("%s order[%d] = %s, want %s", label, i, got[i], expectedOrder[i])
+			}
+		}
+	}
+	if page40Cursor == "" {
+		t.Fatal("expected non-empty cursor for page_size=40")
+	}
+
+	otherReply := f.do(http.MethodGet, "/v1/deliveries?event_id="+otherEventID, token, "")
+	wantStatus(t, otherReply, http.StatusOK, "list deliveries for other event")
+	otherDoc := decodeMgmt[deliveriesFilterPage](t, otherReply)
+	if len(otherDoc.Deliveries) != 1 || otherDoc.Deliveries[0].ID != otherDelID || otherDoc.NextCursor != "" {
+		t.Fatalf("other event deliveries = %+v", otherDoc)
+	}
+
+	foreignReply := f.do(http.MethodGet, "/v1/deliveries?event_id="+foreignEventID, token, "")
+	wantStatus(t, foreignReply, http.StatusOK, "list deliveries for foreign org event")
+	foreignDoc := decodeMgmt[deliveriesFilterPage](t, foreignReply)
+	if len(foreignDoc.Deliveries) != 0 || foreignDoc.NextCursor != "" {
+		t.Fatalf("foreign org deliveries = %+v, want empty", foreignDoc)
+	}
+
+	wantProblem(t, f.do(http.MethodGet, "/v1/deliveries?event_id=not-a-uuid", token, ""),
+		http.StatusBadRequest, "invalid_event_id", "event_id")
+	wantProblem(t, f.do(http.MethodGet, "/v1/deliveries?event_id=E16A0002-0000-4000-8000-000000000001", token, ""),
+		http.StatusBadRequest, "invalid_event_id", "event_id")
+	wantProblem(t, f.do(http.MethodGet, "/v1/deliveries?event_id="+otherEventID+"&cursor="+page40Cursor, token, ""),
+		http.StatusBadRequest, "invalid_cursor", "cursor")
+	wantProblem(t, f.do(http.MethodGet, "/v1/deliveries?cursor="+page40Cursor, token, ""),
+		http.StatusBadRequest, "invalid_cursor", "cursor")
+}
+
+func phase16AHex12(n int) string {
+	const digits = "0123456789abcdef"
+	var buf [12]byte
+	for i := len(buf) - 1; i >= 0; i-- {
+		buf[i] = digits[n&0xf]
+		n >>= 4
+	}
+	return string(buf[:])
+}
+
 func itoa(value int) string {
 	if value == 0 {
 		return "0"

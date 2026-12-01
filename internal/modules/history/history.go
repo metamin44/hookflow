@@ -126,6 +126,7 @@ func (f EventFilter) Fingerprint() string {
 
 // DeliveryFilter is the validated delivery list context.
 type DeliveryFilter struct {
+	EventID     string
 	EndpointID  string
 	State       string
 	CreatedFrom *time.Time
@@ -134,7 +135,7 @@ type DeliveryFilter struct {
 
 // Fingerprint renders the canonical cursor binding of this filter.
 func (f DeliveryFilter) Fingerprint() string {
-	return Fingerprint(CursorDeliveries, f.EndpointID, f.State, timeValue(f.CreatedFrom), timeValue(f.CreatedTo))
+	return Fingerprint(CursorDeliveries, f.EventID, f.EndpointID, f.State, timeValue(f.CreatedFrom), timeValue(f.CreatedTo))
 }
 
 // Position is a keyset position on (time, id).

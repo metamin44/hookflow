@@ -2,14 +2,18 @@ package management
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
+	"net/netip"
 	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/metamin44/hookflow/internal/modules/endpoint"
 	"github.com/metamin44/hookflow/internal/modules/organization"
@@ -314,4 +318,123 @@ func equalStrings(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+func TestMaxTotalEndpointsDerivation(t *testing.T) {
+	if got := (&Service{maxActive: 100}).maxTotalEndpoints(); got != 400 {
+		t.Fatalf("maxTotalEndpoints(100) = %d, want 400", got)
+	}
+	if got := (&Service{maxActive: 2}).maxTotalEndpoints(); got != 8 {
+		t.Fatalf("maxTotalEndpoints(2) = %d, want 8", got)
+	}
+	if got := (&Service{maxActive: math.MaxInt}).maxTotalEndpoints(); got != math.MaxInt {
+		t.Fatalf("maxTotalEndpoints(MaxInt) = %d, want MaxInt", got)
+	}
+}
+
+type capRow struct {
+	scanFn func(dest ...any) error
+}
+
+func (r capRow) Scan(dest ...any) error { return r.scanFn(dest...) }
+
+type capStubTx struct {
+	pgx.Tx
+	liveCount   int
+	activeCount int
+	rolledBack  bool
+}
+
+func (tx *capStubTx) Rollback(context.Context) error {
+	tx.rolledBack = true
+	return nil
+}
+
+func (tx *capStubTx) Commit(context.Context) error { return nil }
+
+func (tx *capStubTx) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
+	switch {
+	case strings.Contains(sql, "FROM organizations"):
+		return capRow{scanFn: func(dest ...any) error {
+			*(dest[0].(*string)) = organization.StatusActive
+			return nil
+		}}
+	case strings.Contains(sql, "status = 'active'"):
+		return capRow{scanFn: func(dest ...any) error {
+			*(dest[0].(*int)) = tx.activeCount
+			return nil
+		}}
+	case strings.Contains(sql, "FROM endpoints"):
+		return capRow{scanFn: func(dest ...any) error {
+			*(dest[0].(*int)) = tx.liveCount
+			return nil
+		}}
+	default:
+		return capRow{scanFn: func(...any) error { return errors.New("unexpected query") }}
+	}
+}
+
+func (tx *capStubTx) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
+	return pgconn.CommandTag{}, errors.New("unexpected exec")
+}
+
+type capStubDB struct {
+	stubDatabase
+	tx *capStubTx
+}
+
+func (db *capStubDB) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
+	if strings.Contains(sql, "FROM organizations") {
+		return capRow{scanFn: func(dest ...any) error {
+			*(dest[0].(*string)) = organization.StatusActive
+			return nil
+		}}
+	}
+	return capRow{scanFn: func(...any) error { return pgx.ErrNoRows }}
+}
+
+func (db *capStubDB) BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error) {
+	return db.tx, nil
+}
+
+func TestCreateEndpointTotalCapAndActiveCap(t *testing.T) {
+	cases := []struct {
+		name        string
+		liveCount   int
+		activeCount int
+		wantCode    string
+	}{
+		{"total cap reached with zero active", 8, 0, "total_endpoint_cap"},
+		{"active cap reached below total cap", 7, 2, "active_endpoint_cap"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tx := &capStubTx{liveCount: tc.liveCount, activeCount: tc.activeCount}
+			db := &capStubDB{tx: tx}
+			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+			provider, err := kek.NewMemoryProvider("dev-1", map[string][]byte{"dev-1": make([]byte, 32)}, rand.Reader)
+			if err != nil {
+				t.Fatalf("NewMemoryProvider: %v", err)
+			}
+			svc, err := NewService(db, provider, 2, logger, rand.Reader)
+			if err != nil {
+				t.Fatalf("NewService: %v", err)
+			}
+			svc.resolver = staticDestinationResolver{addrs: []netip.Addr{netip.MustParseAddr("93.184.216.34")}}
+
+			_, _, err = svc.CreateEndpoint(
+				context.Background(),
+				Identity{OrganizationID: "0198c0de-0000-7000-8000-000000000002", APIKeyID: "0198c0de-0000-7000-8000-000000000099"},
+				RequestMeta{},
+				CreateInput{Name: "orders", URL: "https://example.test/hooks"},
+			)
+			var httpErr *HTTPError
+			if !errors.As(err, &httpErr) || httpErr.Status != http.StatusConflict || httpErr.Code != tc.wantCode {
+				t.Fatalf("CreateEndpoint() error = %#v, want 409 %s", err, tc.wantCode)
+			}
+			if !tx.rolledBack {
+				t.Fatal("transaction was not rolled back on cap rejection")
+			}
+		})
+	}
 }

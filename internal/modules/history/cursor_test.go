@@ -79,6 +79,30 @@ func TestCursorRejectsTamperingAndForeignKeys(t *testing.T) {
 	}
 }
 
+func TestCursorStringValueRoundTrip(t *testing.T) {
+	codec := testCodec(t, "whf_test_token")
+	value, err := codec.Encode(Cursor{
+		Kind:           CursorEndpointSubscriptions,
+		OrganizationID: "0190f5b0-0000-7000-8000-000000000001",
+		ResourceID:     "0190f5b0-0000-7000-8000-000000000009",
+		Value:          "order.created",
+		ID:             "0190f5b0-0000-7000-8000-000000000002",
+	})
+	if err != nil {
+		t.Fatalf("Encode() = %v", err)
+	}
+	decoded, err := codec.Decode(value)
+	if err != nil {
+		t.Fatalf("Decode() = %v", err)
+	}
+	if decoded.Kind != CursorEndpointSubscriptions ||
+		decoded.ResourceID != "0190f5b0-0000-7000-8000-000000000009" ||
+		decoded.Value != "order.created" ||
+		decoded.ID != "0190f5b0-0000-7000-8000-000000000002" {
+		t.Fatalf("decoded cursor = %+v", decoded)
+	}
+}
+
 func TestNewCodecRequiresLongKey(t *testing.T) {
 	if _, err := NewCodec(make([]byte, 31)); err == nil {
 		t.Fatal("short cursor key was accepted")
@@ -99,6 +123,13 @@ func TestFingerprintIsUnambiguous(t *testing.T) {
 	}
 	if (EventFilter{}).Fingerprint() == (EventFilter{Type: "x"}).Fingerprint() {
 		t.Fatal("event filter change was not reflected in the fingerprint")
+	}
+	if (DeliveryFilter{}).Fingerprint() == (DeliveryFilter{EventID: "0190f5b0-0000-7000-8000-000000000001"}).Fingerprint() {
+		t.Fatal("delivery event_id filter change was not reflected in the fingerprint")
+	}
+	if (DeliveryFilter{EventID: "0190f5b0-0000-7000-8000-000000000001"}).Fingerprint() ==
+		(DeliveryFilter{EventID: "0190f5b0-0000-7000-8000-000000000002"}).Fingerprint() {
+		t.Fatal("distinct delivery event_id filters collided in fingerprint")
 	}
 }
 

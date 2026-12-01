@@ -23,14 +23,17 @@ const cursorVersion = 1
 
 // Cursor kinds. A cursor is only accepted by the route that issued it.
 const (
-	CursorEvents     = "events"
-	CursorDeliveries = "deliveries"
-	CursorAttempts   = "attempts"
+	CursorEvents                    = "events"
+	CursorDeliveries                = "deliveries"
+	CursorAttempts                  = "attempts"
+	CursorEndpoints                 = "endpoints"
+	CursorEndpointSubscriptions     = "endpoint_subscriptions"
+	CursorOrganizationSubscriptions = "organization_subscriptions"
 )
 
-// Cursor is the decoded, authenticated pagination position. Time and ID carry
-// the keyset position of the newest or oldest row already returned; Number
-// carries the attempt position. The payload never encodes a database offset.
+// Cursor is the decoded, authenticated pagination position. Time, Value, Number,
+// and ID carry the keyset position of the newest or oldest row already returned.
+// The payload never encodes a database offset.
 type Cursor struct {
 	Version        int       `json:"v"`
 	Kind           string    `json:"k"`
@@ -38,6 +41,7 @@ type Cursor struct {
 	ResourceID     string    `json:"r,omitempty"`
 	Filters        string    `json:"f,omitempty"`
 	Time           time.Time `json:"t,omitzero"`
+	Value          string    `json:"s,omitempty"`
 	ID             string    `json:"i,omitempty"`
 	Number         int       `json:"n,omitempty"`
 }

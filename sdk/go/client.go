@@ -358,6 +358,17 @@ func (c *Client) doOnce(ctx context.Context, spec requestSpec, targetURL string)
 	return meta, retryable, resp.Header.Get("Retry-After"), apiErr
 }
 
+func buildPaginationQuery(cursor string, pageSize int) url.Values {
+	query := url.Values{}
+	if cursor != "" {
+		query.Set("cursor", cursor)
+	}
+	if pageSize > 0 {
+		query.Set("page_size", strconv.Itoa(pageSize))
+	}
+	return query
+}
+
 func sanitizeTransportError(err error) error {
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) && urlErr.Err != nil {

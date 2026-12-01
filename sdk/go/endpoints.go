@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"iter"
 	"net/http"
+	"net/url"
 )
 
 // Endpoint status constants.
@@ -48,7 +50,15 @@ type CreateEndpointResult struct {
 
 // EndpointList is returned by GET /v1/organizations/{org_id}/endpoints.
 type EndpointList struct {
-	Endpoints []Endpoint `json:"endpoints"`
+	Endpoints  []Endpoint `json:"endpoints"`
+	NextCursor string     `json:"next_cursor,omitempty"`
+}
+
+// ListEndpointsOptions configures pagination for
+// GET /v1/organizations/{org_id}/endpoints.
+type ListEndpointsOptions struct {
+	Cursor   string
+	PageSize int
 }
 
 // EndpointResult wraps an Endpoint with its Contract A strong ETag.
@@ -158,13 +168,25 @@ func (c *Client) CreateEndpoint(ctx context.Context, organizationID string, req 
 // ListEndpoints calls GET /v1/organizations/{organization_id}/endpoints
 // (requires scope endpoints:read or endpoints:write).
 func (c *Client) ListEndpoints(ctx context.Context, organizationID string) (*EndpointList, error) {
+	return c.ListEndpointsPage(ctx, organizationID, nil)
+}
+
+// ListEndpointsPage calls GET /v1/organizations/{organization_id}/endpoints
+// with optional keyset pagination parameters (requires scope endpoints:read or
+// endpoints:write).
+func (c *Client) ListEndpointsPage(ctx context.Context, organizationID string, opts *ListEndpointsOptions) (*EndpointList, error) {
 	orgID, err := validatePathID("organization_id", organizationID)
 	if err != nil {
 		return nil, err
 	}
+	var query url.Values
+	if opts != nil {
+		query = buildPaginationQuery(opts.Cursor, opts.PageSize)
+	}
 	meta, err := c.do(ctx, requestSpec{
 		method:        http.MethodGet,
 		path:          "/v1/organizations/" + orgID + "/endpoints",
+		query:         query,
 		authenticated: true,
 	})
 	if err != nil {
@@ -175,6 +197,32 @@ func (c *Client) ListEndpoints(ctx context.Context, organizationID string) (*End
 		return nil, err
 	}
 	return &out, nil
+}
+
+// EndpointsIter iterates through all live endpoints for organizationID.
+func (c *Client) EndpointsIter(ctx context.Context, organizationID string, opts *ListEndpointsOptions) iter.Seq2[Endpoint, error] {
+	return func(yield func(Endpoint, error) bool) {
+		var pageOpts ListEndpointsOptions
+		if opts != nil {
+			pageOpts = *opts
+		}
+		for {
+			page, err := c.ListEndpointsPage(ctx, organizationID, &pageOpts)
+			if err != nil {
+				yield(Endpoint{}, err)
+				return
+			}
+			for _, item := range page.Endpoints {
+				if !yield(item, nil) {
+					return
+				}
+			}
+			if page.NextCursor == "" {
+				return
+			}
+			pageOpts.Cursor = page.NextCursor
+		}
+	}
 }
 
 // GetEndpoint calls GET /v1/organizations/{organization_id}/endpoints/{endpoint_id}

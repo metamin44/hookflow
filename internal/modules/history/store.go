@@ -131,16 +131,39 @@ const deliveryFilterSQL = `
 	 AND ($5::timestamptz IS NULL OR d.created_at < $5::timestamptz)
 	 AND ($6::timestamptz IS NULL OR (d.created_at, d.id) < ($6::timestamptz, $7::uuid))`
 
+const deliveryEventFilterSQL = `
+	 AND d.event_id = $2::uuid
+	 AND ($3::uuid IS NULL OR d.endpoint_id = $3::uuid)
+	 AND ($4::text IS NULL OR d.state = $4::text)
+	 AND ($5::timestamptz IS NULL OR d.created_at >= $5::timestamptz)
+	 AND ($6::timestamptz IS NULL OR d.created_at < $6::timestamptz)
+	 AND ($7::timestamptz IS NULL OR (d.created_at, d.id) < ($7::timestamptz, $8::uuid))`
+
 // ListDeliveries returns one newest-first page and whether more rows remain.
 func ListDeliveries(ctx context.Context, q Querier, organizationID string, filter DeliveryFilter, after *Position, limit int) ([]DeliverySummary, bool, error) {
-	query := `SELECT ` + deliveryColumns + `
-		FROM deliveries d
-		WHERE d.organization_id = $1::uuid` + deliveryFilterSQL + `
-		ORDER BY d.created_at DESC, d.id DESC
-		LIMIT $8`
-	rows, err := q.Query(ctx, query,
-		organizationID, nullableString(filter.EndpointID), nullableString(filter.State),
-		filter.CreatedFrom, filter.CreatedTo, positionTime(after), positionID(after), limit+1)
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if filter.EventID != "" {
+		query := `SELECT ` + deliveryColumns + `
+			FROM deliveries d
+			WHERE d.organization_id = $1::uuid` + deliveryEventFilterSQL + `
+			ORDER BY d.created_at DESC, d.id DESC
+			LIMIT $9`
+		rows, err = q.Query(ctx, query,
+			organizationID, filter.EventID, nullableString(filter.EndpointID), nullableString(filter.State),
+			filter.CreatedFrom, filter.CreatedTo, positionTime(after), positionID(after), limit+1)
+	} else {
+		query := `SELECT ` + deliveryColumns + `
+			FROM deliveries d
+			WHERE d.organization_id = $1::uuid` + deliveryFilterSQL + `
+			ORDER BY d.created_at DESC, d.id DESC
+			LIMIT $8`
+		rows, err = q.Query(ctx, query,
+			organizationID, nullableString(filter.EndpointID), nullableString(filter.State),
+			filter.CreatedFrom, filter.CreatedTo, positionTime(after), positionID(after), limit+1)
+	}
 	if err != nil {
 		return nil, false, fmt.Errorf("list deliveries: %w", err)
 	}

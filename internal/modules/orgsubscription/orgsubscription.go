@@ -125,8 +125,48 @@ func List(ctx context.Context, q Querier, organizationID string) ([]Record, erro
 	if err != nil {
 		return nil, err
 	}
+	return readRecords(rows, 4)
+}
+
+// ListPage returns one (created_at DESC, id DESC)-ordered page of periods and
+// whether more rows remain.
+func ListPage(ctx context.Context, q Querier, organizationID string, afterCreatedAt *time.Time, afterID string, limit int) ([]Record, bool, error) {
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if afterCreatedAt != nil && afterID != "" {
+		rows, err = q.Query(ctx,
+			`SELECT `+columns+` FROM organization_subscriptions
+			 WHERE organization_id = $1::uuid
+			   AND (created_at, id) < ($2::timestamptz, $3::uuid)
+			 ORDER BY created_at DESC, id DESC
+			 LIMIT $4`,
+			organizationID, *afterCreatedAt, afterID, limit+1)
+	} else {
+		rows, err = q.Query(ctx,
+			`SELECT `+columns+` FROM organization_subscriptions
+			 WHERE organization_id = $1::uuid
+			 ORDER BY created_at DESC, id DESC
+			 LIMIT $2`,
+			organizationID, limit+1)
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	records, err := readRecords(rows, limit+1)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(records) > limit {
+		return records[:limit], true, nil
+	}
+	return records, false, nil
+}
+
+func readRecords(rows pgx.Rows, capHint int) ([]Record, error) {
 	defer rows.Close()
-	records := make([]Record, 0, 4)
+	records := make([]Record, 0, capHint)
 	for rows.Next() {
 		record, err := scan(rows)
 		if err != nil {

@@ -225,8 +225,12 @@ func TestMigration0015IndexesConstraintAndNonPublicSchemaIntegration(t *testing.
 	verifyIdemTriggerInSchema(t, ctx, schemaPool)
 
 	// Prove migration 0015 down removes the 4 indexes and up fails closed on an invalid row.
-	if err := m.Steps(-1); err != nil {
-		t.Fatalf("schema %s Steps(-1) error: %v", schemaName, err)
+	if err := m.Migrate(14); err != nil {
+		t.Fatalf("schema %s Migrate(14) error: %v", schemaName, err)
+	}
+	ver, dirty, err = m.Version()
+	if err != nil || ver != 14 || dirty {
+		t.Fatalf("schema %s Version() after Migrate(14) = (%d, %t, %v), want (14, false, nil)", schemaName, ver, dirty, err)
 	}
 	assertSchemaIndexes(t, ctx, pool.Raw(), schemaName, wantIndexes, false)
 

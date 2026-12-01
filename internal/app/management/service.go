@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"sort"
 
 	"github.com/jackc/pgx/v5"
 
 	"github.com/metamin44/hookflow/internal/modules/audit"
 	"github.com/metamin44/hookflow/internal/modules/endpoint"
+	"github.com/metamin44/hookflow/internal/modules/history"
 	"github.com/metamin44/hookflow/internal/modules/organization"
 	"github.com/metamin44/hookflow/internal/modules/subscription"
 	"github.com/metamin44/hookflow/internal/platform/destination"
@@ -121,6 +123,15 @@ func (s *Service) preflightDestination(ctx context.Context, raw string) *endpoin
 	return nil
 }
 
+const totalEndpointCapMultiplier = 4
+
+func (s *Service) maxTotalEndpoints() int {
+	if s.maxActive > math.MaxInt/totalEndpointCapMultiplier {
+		return math.MaxInt
+	}
+	return s.maxActive * totalEndpointCapMultiplier
+}
+
 // CreateEndpoint creates an active endpoint and returns its one-time secret.
 func (s *Service) CreateEndpoint(ctx context.Context, identity Identity, meta RequestMeta, input CreateInput) (endpoint.Record, string, error) {
 	if field := endpoint.ValidateName(input.Name); field != nil {
@@ -171,6 +182,13 @@ func (s *Service) CreateEndpoint(ctx context.Context, identity Identity, meta Re
 		if status == organization.StatusSuspended {
 			return forbidden("organization_suspended", "suspended organizations cannot create endpoints")
 		}
+		liveCount, err := endpoint.CountLive(ctx, tx, identity.OrganizationID)
+		if err != nil {
+			return err
+		}
+		if liveCount >= s.maxTotalEndpoints() {
+			return conflict("total_endpoint_cap", "the organization has reached its total endpoint limit")
+		}
 		count, err := endpoint.CountActive(ctx, tx, identity.OrganizationID)
 		if err != nil {
 			return err
@@ -202,9 +220,51 @@ func (s *Service) CreateEndpoint(ctx context.Context, identity Identity, meta Re
 	return created, material.Token, nil
 }
 
+// EndpointListResult is one (name, id)-ordered endpoint page and its cursor.
+type EndpointListResult struct {
+	Endpoints  []endpoint.Record
+	NextCursor string
+}
+
 // ListEndpoints returns the live endpoints of the organization.
 func (s *Service) ListEndpoints(ctx context.Context, organizationID string) ([]endpoint.Record, error) {
 	return endpoint.List(ctx, s.pool, organizationID)
+}
+
+// ListEndpointsPage returns one bounded, keyset-paginated page of live
+// endpoints for the organization.
+func (s *Service) ListEndpointsPage(ctx context.Context, organizationID, cursor string, pageSizeValue int, cursorKey []byte) (EndpointListResult, error) {
+	pageSize, appErr := managementPageSizeOf(pageSizeValue)
+	if appErr != nil {
+		return EndpointListResult{}, appErr
+	}
+	codec, appErr := cursorCodec(cursorKey)
+	if appErr != nil {
+		return EndpointListResult{}, appErr
+	}
+	afterName, afterID, appErr := decodeStringPosition(codec, cursor, history.CursorEndpoints, organizationID, "")
+	if appErr != nil {
+		return EndpointListResult{}, appErr
+	}
+	records, hasMore, err := endpoint.ListPage(ctx, s.pool, organizationID, afterName, afterID, pageSize)
+	if err != nil {
+		return EndpointListResult{}, err
+	}
+	result := EndpointListResult{Endpoints: records}
+	if hasMore {
+		last := records[len(records)-1]
+		nextCursor, err := codec.Encode(history.Cursor{
+			Kind:           history.CursorEndpoints,
+			OrganizationID: organizationID,
+			Value:          last.Name,
+			ID:             last.ID,
+		})
+		if err != nil {
+			return EndpointListResult{}, internalError()
+		}
+		result.NextCursor = nextCursor
+	}
+	return result, nil
 }
 
 // GetEndpoint returns one live endpoint.
@@ -376,12 +436,60 @@ func (s *Service) RotateSecret(ctx context.Context, identity Identity, meta Requ
 	return updated, material.Token, nil
 }
 
+// SubscriptionListResult is one (event_type, id)-ordered subscription page
+// and its continuation cursor.
+type SubscriptionListResult struct {
+	Subscriptions []subscription.Record
+	NextCursor    string
+}
+
 // ListSubscriptions returns every routing rule of one live endpoint.
 func (s *Service) ListSubscriptions(ctx context.Context, organizationID, endpointID string) ([]subscription.Record, error) {
 	if _, err := s.GetEndpoint(ctx, organizationID, endpointID); err != nil {
 		return nil, err
 	}
 	return subscription.List(ctx, s.pool, organizationID, endpointID)
+}
+
+// ListSubscriptionsPage returns one bounded, keyset-paginated page of routing
+// rules for one live endpoint. Endpoint existence and tenant ownership are
+// verified before validating or consuming any pagination cursor.
+func (s *Service) ListSubscriptionsPage(ctx context.Context, organizationID, endpointID, cursor string, pageSizeValue int, cursorKey []byte) (SubscriptionListResult, error) {
+	pageSize, appErr := managementPageSizeOf(pageSizeValue)
+	if appErr != nil {
+		return SubscriptionListResult{}, appErr
+	}
+	codec, appErr := cursorCodec(cursorKey)
+	if appErr != nil {
+		return SubscriptionListResult{}, appErr
+	}
+	if _, err := s.GetEndpoint(ctx, organizationID, endpointID); err != nil {
+		return SubscriptionListResult{}, err
+	}
+	afterEventType, afterID, appErr := decodeStringPosition(codec, cursor, history.CursorEndpointSubscriptions, organizationID, endpointID)
+	if appErr != nil {
+		return SubscriptionListResult{}, appErr
+	}
+	records, hasMore, err := subscription.ListPage(ctx, s.pool, organizationID, endpointID, afterEventType, afterID, pageSize)
+	if err != nil {
+		return SubscriptionListResult{}, err
+	}
+	result := SubscriptionListResult{Subscriptions: records}
+	if hasMore {
+		last := records[len(records)-1]
+		nextCursor, err := codec.Encode(history.Cursor{
+			Kind:           history.CursorEndpointSubscriptions,
+			OrganizationID: organizationID,
+			ResourceID:     endpointID,
+			Value:          last.EventType,
+			ID:             last.ID,
+		})
+		if err != nil {
+			return SubscriptionListResult{}, internalError()
+		}
+		result.NextCursor = nextCursor
+	}
+	return result, nil
 }
 
 // CreateSubscription creates or reactivates one exact event-type rule.

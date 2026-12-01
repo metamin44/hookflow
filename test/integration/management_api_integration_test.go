@@ -1229,4 +1229,292 @@ func TestManagementRoutingAndLimits(t *testing.T) {
 		http.StatusRequestEntityTooLarge, "payload_too_large", "")
 }
 
+func TestManagementCollectionsPaginationIntegration(t *testing.T) {
+	f := newMgmtFixture(t, mgmtOptions{maxActive: 10})
+	token, _ := f.createKey("full", "endpoints:read", "endpoints:write", "billing:read", "billing:write")
+	otherToken, _ := f.createKey("other", "endpoints:read", "endpoints:write", "billing:read", "billing:write")
+
+	otherOrg := "e16a0000-0000-4000-8000-000000000099"
+	if _, err := f.pool.Exec(context.Background(),
+		`INSERT INTO organizations (id, name, status) VALUES ($1::uuid, $2, 'active')`,
+		otherOrg, "other-"+otherOrg,
+	); err != nil {
+		t.Fatalf("insert second organization: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = f.pool.Exec(context.Background(), `DELETE FROM organizations WHERE id = $1::uuid`, otherOrg)
+	})
+	foreignToken := f.createKeyFor(otherOrg, "foreign", "endpoints:read", "endpoints:write")
+	foreignCreated := f.do(http.MethodPost, "/v1/organizations/"+otherOrg+"/endpoints", foreignToken,
+		`{"name":"foreign-ep","url":"https://example.test/foreign"}`)
+	wantStatus(t, foreignCreated, http.StatusCreated, "create foreign endpoint")
+	foreignEP := decodeMgmt[endpointDoc](t, foreignCreated)
+
+	type endpointsPage struct {
+		Endpoints  []endpointDoc `json:"endpoints"`
+		NextCursor string        `json:"next_cursor"`
+	}
+	type subscriptionDoc struct {
+		ID         string `json:"id"`
+		EndpointID string `json:"endpoint_id"`
+		EventType  string `json:"event_type"`
+		IsActive   bool   `json:"is_active"`
+	}
+	type subscriptionsPage struct {
+		Subscriptions []subscriptionDoc `json:"subscriptions"`
+		NextCursor    string            `json:"next_cursor"`
+	}
+	type orgSubDoc struct {
+		ID   string `json:"id"`
+		Plan string `json:"plan"`
+	}
+	type orgSubsPage struct {
+		Subscriptions []orgSubDoc `json:"subscriptions"`
+		NextCursor    string      `json:"next_cursor"`
+	}
+
+	var firstEP endpointDoc
+	var secondEP endpointDoc
+	for i, name := range []string{"ep-d", "ep-a", "ep-c", "ep-e", "ep-b"} {
+		created := f.createEndpoint(token, fmt.Sprintf(`{"name":%q,"url":"https://example.test/hooks/%d"}`, name, i))
+		switch name {
+		case "ep-a":
+			firstEP = created
+		case "ep-b":
+			secondEP = created
+		}
+	}
+
+	var epNames []string
+	var epPageSizes []int
+	var epCursor string
+	var firstEPCursor string
+	for {
+		path := f.endpoints() + "?page_size=2"
+		if epCursor != "" {
+			path += "&cursor=" + epCursor
+		}
+		reply := f.do(http.MethodGet, path, token, "")
+		wantStatus(t, reply, http.StatusOK, "list endpoints page")
+		page := decodeMgmt[endpointsPage](t, reply)
+		epPageSizes = append(epPageSizes, len(page.Endpoints))
+		for _, ep := range page.Endpoints {
+			epNames = append(epNames, ep.Name)
+		}
+		if firstEPCursor == "" {
+			firstEPCursor = page.NextCursor
+		}
+		if page.NextCursor == "" {
+			break
+		}
+		epCursor = page.NextCursor
+	}
+	if fmt.Sprint(epPageSizes) != "[2 2 1]" {
+		t.Fatalf("endpoint page sizes = %v, want [2 2 1]", epPageSizes)
+	}
+	wantEPNames := []string{"ep-a", "ep-b", "ep-c", "ep-d", "ep-e"}
+	if fmt.Sprint(epNames) != fmt.Sprint(wantEPNames) {
+		t.Fatalf("endpoint names = %v, want %v", epNames, wantEPNames)
+	}
+	epDefault := decodeMgmt[endpointsPage](t, f.do(http.MethodGet, f.endpoints(), token, ""))
+	if len(epDefault.Endpoints) != 5 || epDefault.NextCursor != "" {
+		t.Fatalf("default endpoints = %d next=%q, want 5 empty", len(epDefault.Endpoints), epDefault.NextCursor)
+	}
+
+	for _, bad := range []struct {
+		query string
+		code  string
+		field string
+	}{
+		{"?page_size=0", "invalid_page_size", "page_size"},
+		{"?page_size=-1", "invalid_page_size", "page_size"},
+		{"?page_size=101", "invalid_page_size", "page_size"},
+		{"?page_size=abc", "invalid_page_size", "page_size"},
+		{"?page_size=2&page_size=3", "invalid_filter", "page_size"},
+		{"?cursor=a&cursor=b", "invalid_filter", "cursor"},
+		{"?unknown=1", "unknown_filter", "unknown"},
+		{"?cursor=tampered-cursor", "invalid_cursor", "cursor"},
+	} {
+		wantProblem(t, f.do(http.MethodGet, f.endpoints()+bad.query, token, ""), http.StatusBadRequest, bad.code, bad.field)
+	}
+	wantProblem(t, f.do(http.MethodGet, f.endpoints()+"?cursor="+firstEPCursor, otherToken, ""),
+		http.StatusBadRequest, "invalid_cursor", "cursor")
+
+	for _, ev := range []string{"z.ev", "a.ev", "m.ev", "b.ev"} {
+		wantStatus(t, f.do(http.MethodPost, f.endpoint(firstEP.ID)+"/subscriptions", token,
+			fmt.Sprintf(`{"event_type":%q}`, ev)), http.StatusCreated, "create endpoint subscription")
+	}
+	wantStatus(t, f.do(http.MethodPost, f.endpoint(secondEP.ID)+"/subscriptions", token, `{"event_type":"k.ev"}`),
+		http.StatusCreated, "create second endpoint subscription")
+
+	var subTypes []string
+	var subCursor string
+	var firstSubCursor string
+	var subPageSizes []int
+	for {
+		path := f.endpoint(firstEP.ID) + "/subscriptions?page_size=2"
+		if subCursor != "" {
+			path += "&cursor=" + subCursor
+		}
+		reply := f.do(http.MethodGet, path, token, "")
+		wantStatus(t, reply, http.StatusOK, "list endpoint subscriptions page")
+		page := decodeMgmt[subscriptionsPage](t, reply)
+		subPageSizes = append(subPageSizes, len(page.Subscriptions))
+		for _, sub := range page.Subscriptions {
+			subTypes = append(subTypes, sub.EventType)
+		}
+		if firstSubCursor == "" {
+			firstSubCursor = page.NextCursor
+		}
+		if page.NextCursor == "" {
+			break
+		}
+		subCursor = page.NextCursor
+	}
+	if fmt.Sprint(subPageSizes) != "[2 2]" || fmt.Sprint(subTypes) != "[a.ev b.ev m.ev z.ev]" {
+		t.Fatalf("endpoint subscriptions pages=%v types=%v", subPageSizes, subTypes)
+	}
+	subDefault := decodeMgmt[subscriptionsPage](t,
+		f.do(http.MethodGet, f.endpoint(firstEP.ID)+"/subscriptions", token, ""))
+	if len(subDefault.Subscriptions) != 4 || subDefault.NextCursor != "" {
+		t.Fatalf("default subscriptions = %d next=%q", len(subDefault.Subscriptions), subDefault.NextCursor)
+	}
+	wantProblem(t, f.do(http.MethodGet, f.endpoint(secondEP.ID)+"/subscriptions?cursor="+firstSubCursor, token, ""),
+		http.StatusBadRequest, "invalid_cursor", "cursor")
+	wantProblem(t, f.do(http.MethodGet, f.endpoint(firstEP.ID)+"/subscriptions?cursor="+firstEPCursor, token, ""),
+		http.StatusBadRequest, "invalid_cursor", "cursor")
+
+	deletedEP := f.createEndpoint(token, `{"name":"ep-deleted","url":"https://example.test/deleted"}`)
+	wantStatus(t, f.do(http.MethodDelete, f.endpoint(deletedEP.ID), token, ""), http.StatusNoContent, "soft delete endpoint")
+	for _, hiddenEP := range []string{mustID(t), deletedEP.ID, foreignEP.ID} {
+		wantProblem(t, f.do(http.MethodGet, f.endpoint(hiddenEP)+"/subscriptions", token, ""),
+			http.StatusNotFound, "not_found", "")
+		wantProblem(t, f.do(http.MethodGet, f.endpoint(hiddenEP)+"/subscriptions?cursor=tampered", token, ""),
+			http.StatusNotFound, "not_found", "")
+	}
+
+	subPath := f.orgPath() + "/subscription"
+	subListPath := f.orgPath() + "/subscriptions"
+	var seededOrgSubs []string
+	var lastETag string
+	for i, plan := range []string{"free", "pro", "enterprise", "pro"} {
+		headers := []string(nil)
+		if i > 0 {
+			headers = []string{"If-Match", lastETag}
+		}
+		reply := f.do(http.MethodPut, subPath, token, fmt.Sprintf(`{"plan":%q,"status":"active"}`, plan), headers...)
+		wantStatus(t, reply, map[bool]int{true: http.StatusCreated, false: http.StatusOK}[i == 0], "put org subscription")
+		lastETag = reply.etag()
+		seededOrgSubs = append(seededOrgSubs, decodeMgmt[orgSubDoc](t, reply).ID)
+	}
+	sharedCreatedAt := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+	if _, err := f.pool.Exec(context.Background(),
+		`UPDATE organization_subscriptions SET created_at = $1 WHERE id = ANY($2::uuid[])`,
+		sharedCreatedAt, seededOrgSubs[1:3],
+	); err != nil {
+		t.Fatalf("align org subscription timestamps: %v", err)
+	}
+	rows, err := f.pool.Query(context.Background(),
+		`SELECT id::text FROM organization_subscriptions WHERE organization_id = $1::uuid ORDER BY created_at DESC, id DESC`,
+		f.orgID)
+	if err != nil {
+		t.Fatalf("query expected org subscription order: %v", err)
+	}
+	defer rows.Close()
+	var wantOrgSubIDs []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			t.Fatalf("scan org subscription id: %v", err)
+		}
+		wantOrgSubIDs = append(wantOrgSubIDs, id)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate org subscription rows: %v", err)
+	}
+
+	var gotOrgSubIDs []string
+	var orgSubSizes []int
+	var orgCursor string
+	for {
+		path := subListPath + "?page_size=2"
+		if orgCursor != "" {
+			path += "&cursor=" + orgCursor
+		}
+		reply := f.do(http.MethodGet, path, token, "")
+		wantStatus(t, reply, http.StatusOK, "list org subscriptions page")
+		page := decodeMgmt[orgSubsPage](t, reply)
+		orgSubSizes = append(orgSubSizes, len(page.Subscriptions))
+		for _, sub := range page.Subscriptions {
+			gotOrgSubIDs = append(gotOrgSubIDs, sub.ID)
+		}
+		if page.NextCursor == "" {
+			break
+		}
+		orgCursor = page.NextCursor
+	}
+	if fmt.Sprint(orgSubSizes) != "[2 2]" || fmt.Sprint(gotOrgSubIDs) != fmt.Sprint(wantOrgSubIDs) {
+		t.Fatalf("org subscriptions sizes=%v got=%v want=%v", orgSubSizes, gotOrgSubIDs, wantOrgSubIDs)
+	}
+	orgDefault := decodeMgmt[orgSubsPage](t, f.do(http.MethodGet, subListPath, token, ""))
+	if len(orgDefault.Subscriptions) != 4 || orgDefault.NextCursor != "" {
+		t.Fatalf("default org subscriptions = %d next=%q", len(orgDefault.Subscriptions), orgDefault.NextCursor)
+	}
+	wantProblem(t, f.do(http.MethodGet, subListPath+"?page_size=0", token, ""),
+		http.StatusBadRequest, "invalid_page_size", "page_size")
+	wantProblem(t, f.do(http.MethodGet, subListPath+"?page_size=101", token, ""),
+		http.StatusBadRequest, "invalid_page_size", "page_size")
+	wantProblem(t, f.do(http.MethodGet, subListPath+"?unknown=1", token, ""),
+		http.StatusBadRequest, "unknown_filter", "unknown")
+	wantProblem(t, f.do(http.MethodGet, subListPath+"?page_size=2&page_size=2", token, ""),
+		http.StatusBadRequest, "invalid_filter", "page_size")
+	wantProblem(t, f.do(http.MethodGet, subListPath+"?cursor=tampered", token, ""),
+		http.StatusBadRequest, "invalid_cursor", "cursor")
+}
+
+func TestManagementTotalEndpointCapAndConcurrencyIntegration(t *testing.T) {
+	f := newMgmtFixture(t, mgmtOptions{maxActive: 2})
+	token, _ := f.createKey("full", "endpoints:write")
+
+	var pausedIDs []string
+	for i := range 7 {
+		created := f.createEndpoint(token, fmt.Sprintf(`{"name":"paused-%d","url":"https://example.test/p/%d"}`, i, i))
+		paused := f.do(http.MethodPatch, f.endpoint(created.ID), token, `{"status":"paused"}`, "If-Match", "*")
+		wantStatus(t, paused, http.StatusOK, "pause endpoint")
+		pausedIDs = append(pausedIDs, created.ID)
+	}
+
+	statuses := make(chan int, 2)
+	var wg sync.WaitGroup
+	for i := range 2 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			body := fmt.Sprintf(`{"name":"race-live-%d","url":"https://example.test/r/%d"}`, idx, idx)
+			statuses <- f.status(http.MethodPost, f.endpoints(), token, body)
+		}(i)
+	}
+	wg.Wait()
+	close(statuses)
+
+	var results []int
+	for code := range statuses {
+		results = append(results, code)
+	}
+	sort.Ints(results)
+	if fmt.Sprint(results) != "[201 409]" {
+		t.Fatalf("concurrent total cap statuses = %v, want [201 409]", results)
+	}
+
+	wantProblem(t, f.do(http.MethodPost, f.endpoints(), token,
+		`{"name":"over-total-cap","url":"https://example.test/over"}`),
+		http.StatusConflict, "total_endpoint_cap", "")
+
+	wantStatus(t, f.do(http.MethodDelete, f.endpoint(pausedIDs[0]), token, ""),
+		http.StatusNoContent, "soft delete paused endpoint")
+	wantStatus(t, f.do(http.MethodPost, f.endpoints(), token,
+		`{"name":"freed-slot","url":"https://example.test/freed"}`),
+		http.StatusCreated, "create after soft delete frees total cap slot")
+}
+
 const maxManagementBodyProbe = 1<<20 + 1

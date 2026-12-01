@@ -627,3 +627,80 @@ func TestRedirectRefusalAndResponseLimitAndErrors(t *testing.T) {
 		t.Fatalf("path traversal err = %v, want %v", err, ErrInvalidID)
 	}
 }
+
+func TestPhase16APaginationOptionsAndIterators(t *testing.T) {
+	client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/deliveries":
+			if r.URL.Query().Get("event_id") != testEventID || r.URL.Query().Get("page_size") != "25" {
+				t.Errorf("unexpected deliveries query %q", r.URL.RawQuery)
+			}
+			_, _ = w.Write([]byte(`{"deliveries":[{"id":"` + testDeliveryID + `","event_id":"` + testEventID + `","endpoint_id":"` + testEndpointID + `","state":"succeeded","attempt_count":1,"in_progress":false,"generation":1,"parent_delivery_id":null,"created_at":"2026-11-28T10:00:00Z","next_attempt_at":null,"last_attempt_at":"2026-11-28T10:00:01Z","completed_at":"2026-11-28T10:00:01Z","last_response_status":200}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/organizations/"+testOrgID+"/endpoints":
+			switch r.URL.Query().Get("cursor") {
+			case "":
+				_, _ = w.Write([]byte(`{"endpoints":[{"id":"` + testEndpointID + `","name":"alpha","description":null,"url":"https://example.test/a","status":"active","signing_scheme":"hmac_sha256","http_headers":{}}],"next_cursor":"ep_cur_2"}`))
+			case "ep_cur_2":
+				if r.URL.Query().Get("page_size") != "1" {
+					t.Errorf("endpoint page_size = %q, want 1", r.URL.Query().Get("page_size"))
+				}
+				_, _ = w.Write([]byte(`{"endpoints":[{"id":"019372a0-4c6a-7000-8000-000000000012","name":"beta","description":null,"url":"https://example.test/b","status":"paused","signing_scheme":"hmac_sha256","http_headers":{}}]}`))
+			default:
+				t.Fatalf("unexpected endpoint cursor %q", r.URL.Query().Get("cursor"))
+			}
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/organizations/"+testOrgID+"/endpoints/"+testEndpointID+"/subscriptions":
+			if r.URL.Query().Get("cursor") == "" {
+				_, _ = w.Write([]byte(`{"subscriptions":[{"id":"` + testSubID + `","endpoint_id":"` + testEndpointID + `","event_type":"a.event","is_active":true}],"next_cursor":"sub_cur_2"}`))
+			} else {
+				_, _ = w.Write([]byte(`{"subscriptions":[{"id":"019372a0-4c6a-7000-8000-000000000014","endpoint_id":"` + testEndpointID + `","event_type":"b.event","is_active":false}]}`))
+			}
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/organizations/"+testOrgID+"/subscriptions":
+			if r.URL.Query().Get("cursor") == "" {
+				_, _ = w.Write([]byte(`{"subscriptions":[{"id":"` + testSubID + `","plan":"pro","status":"active","current_period_start":null,"current_period_end":null,"trial_ends_at":null,"canceled_at":null,"created_at":"2026-11-28T11:00:00Z","updated_at":"2026-11-28T11:00:00Z"}],"next_cursor":"orgsub_cur_2"}`))
+			} else {
+				_, _ = w.Write([]byte(`{"subscriptions":[{"id":"019372a0-4c6a-7000-8000-000000000015","plan":"free","status":"canceled","current_period_start":null,"current_period_end":null,"trial_ends_at":null,"canceled_at":"2026-11-28T10:00:00Z","created_at":"2026-11-28T10:00:00Z","updated_at":"2026-11-28T10:00:00Z"}]}`))
+			}
+		default:
+			t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+	})
+
+	ctx := context.Background()
+	delPage, err := client.ListDeliveries(ctx, &ListDeliveriesOptions{EventID: testEventID, PageSize: 25})
+	if err != nil || len(delPage.Deliveries) != 1 || delPage.Deliveries[0].EventID != testEventID {
+		t.Fatalf("ListDeliveries(EventID): %v %+v", err, delPage)
+	}
+
+	var endpoints []Endpoint
+	for ep, err := range client.EndpointsIter(ctx, testOrgID, &ListEndpointsOptions{PageSize: 1}) {
+		if err != nil {
+			t.Fatalf("EndpointsIter: %v", err)
+		}
+		endpoints = append(endpoints, ep)
+	}
+	if len(endpoints) != 2 || endpoints[0].Name != "alpha" || endpoints[1].Name != "beta" {
+		t.Fatalf("EndpointsIter = %+v", endpoints)
+	}
+
+	var subs []EndpointSubscription
+	for sub, err := range client.EndpointSubscriptionsIter(ctx, testOrgID, testEndpointID, &ListEndpointSubscriptionsOptions{PageSize: 1}) {
+		if err != nil {
+			t.Fatalf("EndpointSubscriptionsIter: %v", err)
+		}
+		subs = append(subs, sub)
+	}
+	if len(subs) != 2 || subs[0].EventType != "a.event" || subs[1].EventType != "b.event" {
+		t.Fatalf("EndpointSubscriptionsIter = %+v", subs)
+	}
+
+	var orgSubs []OrganizationSubscription
+	for item, err := range client.OrganizationSubscriptionsIter(ctx, testOrgID, &ListOrganizationSubscriptionsOptions{PageSize: 1}) {
+		if err != nil {
+			t.Fatalf("OrganizationSubscriptionsIter: %v", err)
+		}
+		orgSubs = append(orgSubs, item)
+	}
+	if len(orgSubs) != 2 || orgSubs[0].Plan != PlanPro || orgSubs[1].Plan != PlanFree {
+		t.Fatalf("OrganizationSubscriptionsIter = %+v", orgSubs)
+	}
+}

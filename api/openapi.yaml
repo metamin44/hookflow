@@ -347,8 +347,8 @@ paths:
       description: |
         Returns one newest-first (`created_at DESC, id DESC`) keyset-paginated
         page of webhook delivery summaries belonging to the authenticated API
-        key's organization, with optional filters on endpoint, stored delivery
-        state, and creation time window.
+        key's organization, with optional filters on event, endpoint, stored
+        delivery state, and creation time window.
 
         **Required scope:** `deliveries:read` (independent; not implied by any
         other scope).
@@ -359,6 +359,11 @@ paths:
       x-required-scopes:
         - deliveries:read
       parameters:
+        - name: event_id
+          in: query
+          description: Filter deliveries belonging to this canonical lowercase event UUID.
+          schema:
+            $ref: "#/components/schemas/CanonicalUUID"
         - name: endpoint_id
           in: query
           description: Filter deliveries targeting this canonical lowercase endpoint UUID.
@@ -634,7 +639,7 @@ paths:
         "405":
           $ref: "#/components/responses/MethodNotAllowed"
         "409":
-          description: Active endpoint limit reached (`active_endpoint_cap`) or duplicate live name (`endpoint_name_conflict`).
+          description: Active endpoint limit reached (`active_endpoint_cap`), total live endpoint limit reached (`total_endpoint_cap`), or duplicate live name (`endpoint_name_conflict`).
           content:
             application/problem+json:
               schema:
@@ -650,9 +655,9 @@ paths:
       operationId: listEndpoints
       summary: List live webhook endpoints
       description: |
-        Returns all non-deleted webhook endpoints belonging to the
-        authenticated organization, with redacted custom headers and without
-        signing secrets or entity tags.
+        Returns one `(name ASC, id ASC)` keyset-paginated page of non-deleted
+        webhook endpoints belonging to the authenticated organization, with
+        redacted custom headers and without signing secrets or entity tags.
 
         **Required scope:** `endpoints:read` (or `endpoints:write`).
       tags:
@@ -664,9 +669,11 @@ paths:
         - endpoints:write
       parameters:
         - $ref: "#/components/parameters/OrganizationIDPath"
+        - $ref: "#/components/parameters/CursorQuery"
+        - $ref: "#/components/parameters/ManagementPageSizeQuery"
       responses:
         "200":
-          description: List of live endpoints.
+          description: One page of live endpoints.
           headers:
             Cache-Control:
               $ref: "#/components/headers/CacheControlNoStore"
@@ -674,6 +681,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/EndpointListResponse"
+        "400":
+          description: Invalid or unknown filter, invalid page size, or invalid cursor.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
@@ -914,8 +927,8 @@ paths:
       operationId: listEndpointSubscriptions
       summary: List event-type subscriptions for an endpoint
       description: |
-        Returns all routing rules (both active and inactive) for one live
-        endpoint, ordered lexicographically by `event_type`.
+        Returns one `(event_type ASC, id ASC)` keyset-paginated page of routing
+        rules (both active and inactive) for one live endpoint.
 
         **Required scope:** `endpoints:read` (or `endpoints:write`).
       tags:
@@ -928,9 +941,11 @@ paths:
       parameters:
         - $ref: "#/components/parameters/OrganizationIDPath"
         - $ref: "#/components/parameters/EndpointIDPath"
+        - $ref: "#/components/parameters/CursorQuery"
+        - $ref: "#/components/parameters/ManagementPageSizeQuery"
       responses:
         "200":
-          description: List of endpoint subscriptions.
+          description: One page of endpoint subscriptions.
           headers:
             Cache-Control:
               $ref: "#/components/headers/CacheControlNoStore"
@@ -938,6 +953,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/EndpointSubscriptionListResponse"
+        "400":
+          description: Invalid or unknown filter, invalid page size, or invalid cursor.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
@@ -1261,9 +1282,9 @@ paths:
       operationId: listOrganizationSubscriptions
       summary: List organization subscription period history
       description: |
-        Returns the complete append-only history of organization subscription
-        periods (both open and canceled) ordered newest first (`created_at DESC,
-        id DESC`) for auditing and lifecycle inspection.
+        Returns one newest-first (`created_at DESC, id DESC`) keyset-paginated
+        page of organization subscription periods (both open and canceled) for
+        auditing and lifecycle inspection.
 
         **Required scope:** `billing:read` (or `billing:write`).
       tags:
@@ -1275,9 +1296,11 @@ paths:
         - billing:write
       parameters:
         - $ref: "#/components/parameters/OrganizationIDPath"
+        - $ref: "#/components/parameters/CursorQuery"
+        - $ref: "#/components/parameters/ManagementPageSizeQuery"
       responses:
         "200":
-          description: Organization subscription history.
+          description: One page of organization subscription history.
           headers:
             Cache-Control:
               $ref: "#/components/headers/CacheControlNoStore"
@@ -1285,6 +1308,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/OrganizationSubscriptionListResponse"
+        "400":
+          description: Invalid or unknown filter, invalid page size, or invalid cursor.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
@@ -1612,6 +1641,16 @@ components:
         minimum: 1
         maximum: 100
         default: 50
+    ManagementPageSizeQuery:
+      name: page_size
+      in: query
+      required: false
+      description: Maximum number of rows per page on management collection lists (1–100, default 100).
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 100
     OperationWindowQuery:
       name: window
       in: query
@@ -2399,7 +2438,7 @@ components:
 
     EndpointListResponse:
       type: object
-      description: Collection of all non-deleted webhook endpoints for an organization.
+      description: Keyset-paginated list of non-deleted webhook endpoints for an organization.
       additionalProperties: false
       required:
         - endpoints
@@ -2408,6 +2447,8 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/Endpoint"
+        next_cursor:
+          type: string
 
     PatchEndpointRequest:
       type: object
@@ -2467,7 +2508,7 @@ components:
 
     EndpointSubscriptionListResponse:
       type: object
-      description: Collection of active and inactive event-type subscriptions for an endpoint.
+      description: Keyset-paginated list of active and inactive event-type subscriptions for an endpoint.
       additionalProperties: false
       required:
         - subscriptions
@@ -2476,6 +2517,8 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/EndpointSubscription"
+        next_cursor:
+          type: string
 
     CreateEndpointSubscriptionRequest:
       type: object
@@ -2537,7 +2580,7 @@ components:
 
     OrganizationSubscriptionListResponse:
       type: object
-      description: Append-only list of organization subscription periods ordered newest first.
+      description: Keyset-paginated list of organization subscription periods ordered newest first.
       additionalProperties: false
       required:
         - subscriptions
@@ -2546,6 +2589,8 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/OrganizationSubscription"
+        next_cursor:
+          type: string
 
     PutOrganizationSubscriptionRequest:
       type: object

@@ -28,6 +28,7 @@ type EventListResult struct {
 
 // DeliveryListQuery is the validated delivery history query.
 type DeliveryListQuery struct {
+	EventID     string
 	EndpointID  string
 	State       string
 	CreatedFrom *time.Time
@@ -121,6 +122,7 @@ func (s *Service) ListDeliveries(ctx context.Context, organizationID string, que
 		return DeliveryListResult{}, appErr
 	}
 	filter := history.DeliveryFilter{
+		EventID:     query.EventID,
 		EndpointID:  query.EndpointID,
 		State:       query.State,
 		CreatedFrom: query.CreatedFrom,
@@ -232,10 +234,28 @@ func decodePosition(codec *history.Codec, value, kind, organizationID, resourceI
 	}
 	if decoded.Kind != kind || decoded.OrganizationID != organizationID ||
 		decoded.ResourceID != resourceID || decoded.Filters != filter ||
-		decoded.Time.IsZero() || !canonicalUUID(decoded.ID) {
+		decoded.Time.IsZero() || !canonicalUUID(decoded.ID) ||
+		decoded.Value != "" || decoded.Number != 0 {
 		return nil, cursorRejection()
 	}
 	return &history.Position{Time: decoded.Time, ID: decoded.ID}, nil
+}
+
+func decodeStringPosition(codec *history.Codec, value, kind, organizationID, resourceID string) (string, string, *HTTPError) {
+	if value == "" {
+		return "", "", nil
+	}
+	decoded, err := codec.Decode(value)
+	if err != nil {
+		return "", "", cursorRejection()
+	}
+	if decoded.Kind != kind || decoded.OrganizationID != organizationID ||
+		decoded.ResourceID != resourceID || decoded.Filters != "" ||
+		decoded.Value == "" || !canonicalUUID(decoded.ID) ||
+		!decoded.Time.IsZero() || decoded.Number != 0 {
+		return "", "", cursorRejection()
+	}
+	return decoded.Value, decoded.ID, nil
 }
 
 func cursorRejection() *HTTPError {
@@ -244,10 +264,18 @@ func cursorRejection() *HTTPError {
 }
 
 func pageSizeOf(value int) (int, *HTTPError) {
+	return pageSizeOfWithDefault(value, history.DefaultPageSize, history.MaxPageSize)
+}
+
+func managementPageSizeOf(value int) (int, *HTTPError) {
+	return pageSizeOfWithDefault(value, managementListDefaultPageSize, managementListMaxPageSize)
+}
+
+func pageSizeOfWithDefault(value, defaultSize, maxSize int) (int, *HTTPError) {
 	if value == 0 {
-		return history.DefaultPageSize, nil
+		return defaultSize, nil
 	}
-	if value < 1 || value > history.MaxPageSize {
+	if value < 1 || value > maxSize {
 		return 0, fieldRejection("page_size", "invalid_page_size",
 			"page_size must be between 1 and 100")
 	}

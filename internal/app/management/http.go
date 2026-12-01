@@ -205,16 +205,21 @@ func (h *Handler) listEndpoints(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, r, insufficientScope())
 		return
 	}
-	records, err := h.service.ListEndpoints(r.Context(), identity.OrganizationID)
+	cursor, pageSize, appErr := decodeManagementListQuery(r.URL.Query())
+	if appErr != nil {
+		h.writeError(w, r, appErr)
+		return
+	}
+	result, err := h.service.ListEndpointsPage(r.Context(), identity.OrganizationID, cursor, pageSize, cursorKey(r))
 	if err != nil {
 		h.writeError(w, r, err)
 		return
 	}
-	documents := make([]endpoint.Representation, 0, len(records))
-	for _, record := range records {
+	documents := make([]endpoint.Representation, 0, len(result.Endpoints))
+	for _, record := range result.Endpoints {
 		documents = append(documents, record.RedactedRepresent())
 	}
-	writeJSON(w, http.StatusOK, endpointsResponse{Endpoints: documents})
+	writeJSON(w, http.StatusOK, endpointsResponse{Endpoints: documents, NextCursor: result.NextCursor})
 }
 
 func (h *Handler) getEndpoint(w http.ResponseWriter, r *http.Request) {
@@ -310,16 +315,21 @@ func (h *Handler) listSubscriptions(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, r, insufficientScope())
 		return
 	}
-	records, err := h.service.ListSubscriptions(r.Context(), identity.OrganizationID, r.PathValue("endpoint_id"))
+	cursor, pageSize, appErr := decodeManagementListQuery(r.URL.Query())
+	if appErr != nil {
+		h.writeError(w, r, appErr)
+		return
+	}
+	result, err := h.service.ListSubscriptionsPage(r.Context(), identity.OrganizationID, r.PathValue("endpoint_id"), cursor, pageSize, cursorKey(r))
 	if err != nil {
 		h.writeError(w, r, err)
 		return
 	}
-	documents := make([]subscription.Representation, 0, len(records))
-	for _, record := range records {
+	documents := make([]subscription.Representation, 0, len(result.Subscriptions))
+	for _, record := range result.Subscriptions {
 		documents = append(documents, record.Represent())
 	}
-	writeJSON(w, http.StatusOK, subscriptionsResponse{Subscriptions: documents})
+	writeJSON(w, http.StatusOK, subscriptionsResponse{Subscriptions: documents, NextCursor: result.NextCursor})
 }
 
 func (h *Handler) createSubscription(w http.ResponseWriter, r *http.Request) {
@@ -400,16 +410,21 @@ func (h *Handler) listOrganizationSubscriptions(w http.ResponseWriter, r *http.R
 		h.writeError(w, r, insufficientScope())
 		return
 	}
-	records, err := h.service.ListOrganizationSubscriptions(r.Context(), identity.OrganizationID)
+	cursor, pageSize, appErr := decodeManagementListQuery(r.URL.Query())
+	if appErr != nil {
+		h.writeError(w, r, appErr)
+		return
+	}
+	result, err := h.service.ListOrganizationSubscriptionsPage(r.Context(), identity.OrganizationID, cursor, pageSize, cursorKey(r))
 	if err != nil {
 		h.writeError(w, r, err)
 		return
 	}
-	documents := make([]orgsubscription.Representation, 0, len(records))
-	for _, record := range records {
+	documents := make([]orgsubscription.Representation, 0, len(result.Subscriptions))
+	for _, record := range result.Subscriptions {
 		documents = append(documents, record.Represent())
 	}
-	writeJSON(w, http.StatusOK, organizationSubscriptionsResponse{Subscriptions: documents})
+	writeJSON(w, http.StatusOK, organizationSubscriptionsResponse{Subscriptions: documents, NextCursor: result.NextCursor})
 }
 
 func (h *Handler) putOrganizationSubscription(w http.ResponseWriter, r *http.Request) {
@@ -551,15 +566,18 @@ func subscriptionLocation(organizationID, endpointID, subscriptionID string) str
 }
 
 type endpointsResponse struct {
-	Endpoints []endpoint.Representation `json:"endpoints"`
+	Endpoints  []endpoint.Representation `json:"endpoints"`
+	NextCursor string                    `json:"next_cursor,omitempty"`
 }
 
 type subscriptionsResponse struct {
 	Subscriptions []subscription.Representation `json:"subscriptions"`
+	NextCursor    string                        `json:"next_cursor,omitempty"`
 }
 
 type organizationSubscriptionsResponse struct {
 	Subscriptions []orgsubscription.Representation `json:"subscriptions"`
+	NextCursor    string                           `json:"next_cursor,omitempty"`
 }
 
 type createEndpointResponse struct {

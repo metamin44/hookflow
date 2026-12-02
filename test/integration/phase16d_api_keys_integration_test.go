@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -239,9 +240,9 @@ func TestAPIKeysActiveCapAndLocalPositiveCacheEvictionIntegration(t *testing.T) 
 	}
 
 	httpReq := func(method, path, token, body string) int {
-		var rdr = strings.NewReader(body)
-		if body == "" {
-			rdr = nil
+		var rdr io.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
 		}
 		req, _ := http.NewRequest(method, srv.URL+path, rdr)
 		req.Header.Set("Authorization", "Bearer "+token)

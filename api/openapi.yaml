@@ -3496,6 +3496,7 @@ components:
 
     BulkRetrySummary:
       type: object
+      description: Aggregate request, retried, and failed counts for a bulk delivery retry call.
       additionalProperties: false
       required:
         - requested
@@ -3515,6 +3516,7 @@ components:
 
     BulkRetryDeliveryResult:
       type: object
+      description: Per-delivery outcome entry preserving the order of `delivery_ids`.
       additionalProperties: false
       required:
         - delivery_id

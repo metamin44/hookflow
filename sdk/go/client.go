@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -18,10 +19,11 @@ import (
 
 // Client defaults and protocol limits.
 const (
-	DefaultUserAgent              = "hookflow-sdk-go/1.0"
+	DefaultUserAgent              = "hookflow-sdk-go/0.2.0"
 	DefaultTimeout                = 30 * time.Second
 	DefaultMaxResponseBytes int64 = 8 << 20
 	MaxIdempotencyKeyBytes        = 200
+	MaxUserAgentBytes             = 512
 )
 
 // RetryPolicy configures optional automatic retries strictly for GET requests.
@@ -80,8 +82,8 @@ func WithTransport(rt http.RoundTripper) ClientOption {
 // WithUserAgent sets a custom User-Agent header sent on SDK requests.
 func WithUserAgent(userAgent string) ClientOption {
 	return func(cfg *clientConfig) error {
-		if userAgent == "" || strings.ContainsAny(userAgent, "\r\n\x00") {
-			return fmt.Errorf("%w: user agent must be non-empty without control characters", ErrInvalidOption)
+		if strings.TrimSpace(userAgent) == "" || len(userAgent) > MaxUserAgentBytes || !utf8.ValidString(userAgent) || hasControl(userAgent) {
+			return fmt.Errorf("%w: user agent must be 1 to %d non-blank UTF-8 bytes without control characters", ErrInvalidOption, MaxUserAgentBytes)
 		}
 		cfg.userAgent = userAgent
 		return nil
@@ -245,11 +247,44 @@ func ValidateIdempotencyKey(key string) error {
 	return nil
 }
 
+func hasControl(value string) bool {
+	for _, r := range value {
+		if unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
 func validatePathID(name, value string) (string, error) {
-	if value == "" || strings.ContainsAny(value, "/\\?#\r\n\x00") {
+	if strings.TrimSpace(value) == "" || value == "." || value == ".." || !utf8.ValidString(value) || strings.ContainsAny(value, "/\\?#") || hasControl(value) {
 		return "", fmt.Errorf("%w: %s", ErrInvalidID, name)
 	}
 	return url.PathEscape(value), nil
+}
+
+func validateIfMatch(ifMatch string) error {
+	if ifMatch == "" {
+		return nil
+	}
+	if !utf8.ValidString(ifMatch) || hasControl(ifMatch) {
+		return fmt.Errorf("%w: If-Match must not contain control characters", ErrInvalidRequest)
+	}
+	return nil
+}
+
+func validatePageSize(pageSize int) error {
+	if pageSize < 0 {
+		return fmt.Errorf("%w: page_size must not be negative", ErrInvalidRequest)
+	}
+	return nil
+}
+
+func validateLimit(limit int) error {
+	if limit < 0 {
+		return fmt.Errorf("%w: limit must not be negative", ErrInvalidRequest)
+	}
+	return nil
 }
 
 type requestSpec struct {
@@ -268,6 +303,9 @@ type responseMeta struct {
 }
 
 func (c *Client) do(ctx context.Context, spec requestSpec) (responseMeta, error) {
+	if c == nil || c.httpClient == nil {
+		return responseMeta{}, fmt.Errorf("%w: client must be initialized with NewClient", ErrInvalidRequest)
+	}
 	if ctx == nil {
 		return responseMeta{}, fmt.Errorf("%w: context is required", ErrInvalidRequest)
 	}
@@ -358,7 +396,10 @@ func (c *Client) doOnce(ctx context.Context, spec requestSpec, targetURL string)
 	return meta, retryable, resp.Header.Get("Retry-After"), apiErr
 }
 
-func buildPaginationQuery(cursor string, pageSize int) url.Values {
+func buildPaginationQuery(cursor string, pageSize int) (url.Values, error) {
+	if err := validatePageSize(pageSize); err != nil {
+		return nil, err
+	}
 	query := url.Values{}
 	if cursor != "" {
 		query.Set("cursor", cursor)
@@ -366,7 +407,40 @@ func buildPaginationQuery(cursor string, pageSize int) url.Values {
 	if pageSize > 0 {
 		query.Set("page_size", strconv.Itoa(pageSize))
 	}
-	return query
+	return query, nil
+}
+
+func paginate[T any](ctx context.Context, initialCursor string, fetch func(cursor string) ([]T, string, error)) iter.Seq2[T, error] {
+	return func(yield func(T, error) bool) {
+		cursor := initialCursor
+		for {
+			var zero T
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					yield(zero, err)
+					return
+				}
+			}
+			items, nextCursor, err := fetch(cursor)
+			if err != nil {
+				yield(zero, err)
+				return
+			}
+			for _, item := range items {
+				if !yield(item, nil) {
+					return
+				}
+			}
+			if nextCursor == "" {
+				return
+			}
+			if nextCursor == cursor || len(items) == 0 {
+				yield(zero, ErrPaginationStalled)
+				return
+			}
+			cursor = nextCursor
+		}
+	}
 }
 
 func sanitizeTransportError(err error) error {

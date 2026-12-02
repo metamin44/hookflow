@@ -181,7 +181,10 @@ func (c *Client) ListEndpointsPage(ctx context.Context, organizationID string, o
 	}
 	var query url.Values
 	if opts != nil {
-		query = buildPaginationQuery(opts.Cursor, opts.PageSize)
+		query, err = buildPaginationQuery(opts.Cursor, opts.PageSize)
+		if err != nil {
+			return nil, err
+		}
 	}
 	meta, err := c.do(ctx, requestSpec{
 		method:        http.MethodGet,
@@ -201,28 +204,18 @@ func (c *Client) ListEndpointsPage(ctx context.Context, organizationID string, o
 
 // EndpointsIter iterates through all live endpoints for organizationID.
 func (c *Client) EndpointsIter(ctx context.Context, organizationID string, opts *ListEndpointsOptions) iter.Seq2[Endpoint, error] {
-	return func(yield func(Endpoint, error) bool) {
-		var pageOpts ListEndpointsOptions
-		if opts != nil {
-			pageOpts = *opts
-		}
-		for {
-			page, err := c.ListEndpointsPage(ctx, organizationID, &pageOpts)
-			if err != nil {
-				yield(Endpoint{}, err)
-				return
-			}
-			for _, item := range page.Endpoints {
-				if !yield(item, nil) {
-					return
-				}
-			}
-			if page.NextCursor == "" {
-				return
-			}
-			pageOpts.Cursor = page.NextCursor
-		}
+	var pageOpts ListEndpointsOptions
+	if opts != nil {
+		pageOpts = *opts
 	}
+	return paginate(ctx, pageOpts.Cursor, func(cursor string) ([]Endpoint, string, error) {
+		pageOpts.Cursor = cursor
+		page, err := c.ListEndpointsPage(ctx, organizationID, &pageOpts)
+		if err != nil {
+			return nil, "", err
+		}
+		return page.Endpoints, page.NextCursor, nil
+	})
 }
 
 // GetEndpoint calls GET /v1/organizations/{organization_id}/endpoints/{endpoint_id}
@@ -262,6 +255,9 @@ func (c *Client) PatchEndpoint(ctx context.Context, organizationID, endpointID, 
 	}
 	epID, err := validatePathID("endpoint_id", endpointID)
 	if err != nil {
+		return nil, err
+	}
+	if err := validateIfMatch(ifMatch); err != nil {
 		return nil, err
 	}
 	body, err := json.Marshal(req)
@@ -319,6 +315,9 @@ func (c *Client) RotateEndpointSecret(ctx context.Context, organizationID, endpo
 	}
 	epID, err := validatePathID("endpoint_id", endpointID)
 	if err != nil {
+		return nil, err
+	}
+	if err := validateIfMatch(ifMatch); err != nil {
 		return nil, err
 	}
 	headers := make(http.Header, 1)

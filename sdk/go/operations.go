@@ -151,6 +151,9 @@ func (c *Client) GetOperationalEndpointHealth(ctx context.Context, organizationI
 	}
 	query := url.Values{}
 	if opts != nil {
+		if err := validateLimit(opts.Limit); err != nil {
+			return nil, err
+		}
 		if opts.Window != "" {
 			query.Set("window", opts.Window)
 		}

@@ -5,7 +5,6 @@ import (
 	"iter"
 	"net/http"
 	"net/url"
-	"strconv"
 	"time"
 )
 
@@ -106,10 +105,14 @@ type ListDeliveryAttemptsOptions struct {
 
 // ListDeliveries calls GET /v1/deliveries (requires scope deliveries:read).
 func (c *Client) ListDeliveries(ctx context.Context, opts *ListDeliveriesOptions) (*DeliveryList, error) {
+	query, err := buildDeliveryListQuery(opts)
+	if err != nil {
+		return nil, err
+	}
 	meta, err := c.do(ctx, requestSpec{
 		method:        http.MethodGet,
 		path:          "/v1/deliveries",
-		query:         buildDeliveryListQuery(opts),
+		query:         query,
 		authenticated: true,
 	})
 	if err != nil {
@@ -122,10 +125,13 @@ func (c *Client) ListDeliveries(ctx context.Context, opts *ListDeliveriesOptions
 	return &out, nil
 }
 
-func buildDeliveryListQuery(opts *ListDeliveriesOptions) url.Values {
-	query := url.Values{}
+func buildDeliveryListQuery(opts *ListDeliveriesOptions) (url.Values, error) {
 	if opts == nil {
-		return query
+		return url.Values{}, nil
+	}
+	query, err := buildPaginationQuery(opts.Cursor, opts.PageSize)
+	if err != nil {
+		return nil, err
 	}
 	if opts.EventID != "" {
 		query.Set("event_id", opts.EventID)
@@ -142,39 +148,23 @@ func buildDeliveryListQuery(opts *ListDeliveriesOptions) url.Values {
 	if opts.CreatedTo != nil {
 		query.Set("created_to", opts.CreatedTo.UTC().Format(time.RFC3339Nano))
 	}
-	if opts.Cursor != "" {
-		query.Set("cursor", opts.Cursor)
-	}
-	if opts.PageSize > 0 {
-		query.Set("page_size", strconv.Itoa(opts.PageSize))
-	}
-	return query
+	return query, nil
 }
 
 // DeliveriesIter iterates through all delivery pages matching opts.
 func (c *Client) DeliveriesIter(ctx context.Context, opts *ListDeliveriesOptions) iter.Seq2[DeliverySummary, error] {
-	return func(yield func(DeliverySummary, error) bool) {
-		var pageOpts ListDeliveriesOptions
-		if opts != nil {
-			pageOpts = *opts
-		}
-		for {
-			page, err := c.ListDeliveries(ctx, &pageOpts)
-			if err != nil {
-				yield(DeliverySummary{}, err)
-				return
-			}
-			for _, item := range page.Deliveries {
-				if !yield(item, nil) {
-					return
-				}
-			}
-			if page.NextCursor == "" {
-				return
-			}
-			pageOpts.Cursor = page.NextCursor
-		}
+	var pageOpts ListDeliveriesOptions
+	if opts != nil {
+		pageOpts = *opts
 	}
+	return paginate(ctx, pageOpts.Cursor, func(cursor string) ([]DeliverySummary, string, error) {
+		pageOpts.Cursor = cursor
+		page, err := c.ListDeliveries(ctx, &pageOpts)
+		if err != nil {
+			return nil, "", err
+		}
+		return page.Deliveries, page.NextCursor, nil
+	})
 }
 
 // GetDelivery calls GET /v1/deliveries/{delivery_id} (requires scope deliveries:read).
@@ -205,13 +195,11 @@ func (c *Client) ListDeliveryAttempts(ctx context.Context, deliveryID string, op
 	if err != nil {
 		return nil, err
 	}
-	query := url.Values{}
+	var query url.Values
 	if opts != nil {
-		if opts.Cursor != "" {
-			query.Set("cursor", opts.Cursor)
-		}
-		if opts.PageSize > 0 {
-			query.Set("page_size", strconv.Itoa(opts.PageSize))
+		query, err = buildPaginationQuery(opts.Cursor, opts.PageSize)
+		if err != nil {
+			return nil, err
 		}
 	}
 
@@ -234,28 +222,18 @@ func (c *Client) ListDeliveryAttempts(ctx context.Context, deliveryID string, op
 // DeliveryAttemptsIter iterates oldest-first through all attempt pages for a
 // delivery.
 func (c *Client) DeliveryAttemptsIter(ctx context.Context, deliveryID string, opts *ListDeliveryAttemptsOptions) iter.Seq2[Attempt, error] {
-	return func(yield func(Attempt, error) bool) {
-		var pageOpts ListDeliveryAttemptsOptions
-		if opts != nil {
-			pageOpts = *opts
-		}
-		for {
-			page, err := c.ListDeliveryAttempts(ctx, deliveryID, &pageOpts)
-			if err != nil {
-				yield(Attempt{}, err)
-				return
-			}
-			for _, item := range page.Attempts {
-				if !yield(item, nil) {
-					return
-				}
-			}
-			if page.NextCursor == "" {
-				return
-			}
-			pageOpts.Cursor = page.NextCursor
-		}
+	var pageOpts ListDeliveryAttemptsOptions
+	if opts != nil {
+		pageOpts = *opts
 	}
+	return paginate(ctx, pageOpts.Cursor, func(cursor string) ([]Attempt, string, error) {
+		pageOpts.Cursor = cursor
+		page, err := c.ListDeliveryAttempts(ctx, deliveryID, &pageOpts)
+		if err != nil {
+			return nil, "", err
+		}
+		return page.Attempts, page.NextCursor, nil
+	})
 }
 
 // RetryDelivery calls POST /v1/deliveries/{delivery_id}/retry (requires scope

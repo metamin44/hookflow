@@ -5,20 +5,26 @@ Official zero-dependency Go SDK for the [HookFlow](../../README.md) transactiona
 ## Features
 
 - **Pure Go standard library:** Zero third-party runtime dependencies (`go.mod` has no external `require` entries).
-- **Complete API coverage:** Covers all HookFlow `/v1/` routes (event ingestion, delivery history, manual delivery retry, endpoint management, endpoint subscriptions, organization subscriptions, and operational observability) plus unauthenticated `/health/live` and `/health/ready` probes.
+- **Complete API coverage:** Covers all HookFlow `/v1/` routes (event ingestion, delivery history, manual delivery retry, endpoint management, endpoint subscriptions, organization subscriptions, operational observability, and organization audit logs under `audit:read`) plus unauthenticated `/health/live` and `/health/ready` probes.
+- **Keyset pagination & Go 1.23+ iterators:**
+  - `ListDeliveriesOptions.EventID` filtering alongside `EndpointID`, `State`, and time windows (`[From, To)`).
+  - Paginated `List*Page` / `List*` methods and `iter.Seq2` iterators (`EventsIter`, `DeliveriesIter`, `DeliveryAttemptsIter`, `EndpointsIter`, `EndpointSubscriptionsIter`, `OrganizationSubscriptionsIter`, `AuditLogsIter`) with fail-closed `ErrPaginationStalled` and context cancellation guards.
 - **Explicit safety invariants:**
   - Caller-owned `Idempotency-Key` values are never silently generated or replaced.
+  - Client-side fail-closed validation rejects nil `*Client` receivers, negative `PageSize`/`Limit` values, traversal/blank path IDs (`"."`, `".."`), and control characters in `User-Agent` (max 512 bytes) or `If-Match`.
   - Automatic retries are disabled by default; optional `WithGETRetryPolicy` retries `GET` requests only and never retries mutations.
   - HTTP redirects are blocked by default to protect bearer tokens.
   - Contract A strong `ETag` / `If-Match` support and tri-state `Optional[T]` fields for `PATCH` requests.
-  - Typed RFC 9457 `APIError` handling without leaking API keys or signing secrets.
+  - Typed RFC 9457 `APIError` handling (`IsBadRequest`, `IsTooManyRequests`, `IsConflict`, `IsPreconditionFailed`, `IsPreconditionRequired`, etc.) without leaking API keys or signing secrets.
 - **Webhook verification (`sdk/go/webhook`):** Constant-time HMAC-SHA256 verification of HookFlow's Standard Webhooks v1 signatures with `whsec_` 32-byte key decoding, 5-minute default replay tolerance, bounded body reading, and dual-secret rotation support.
 
 ## Requirements
 
 - **Go 1.26+**
 
-## Installation
+## Installation & Versioning
+
+The Go SDK is versioned as a Go submodule under the `sdk/go/vX.Y.Z` tag convention (latest published release: `sdk/go/v0.1.1`; `sdk/go/v0.2.0` is prepared in [CHANGELOG.md](CHANGELOG.md) and not yet tagged/published):
 
 ```bash
 go get github.com/metamin44/hookflow/sdk/go@v0.1.1
@@ -147,6 +153,7 @@ func newWebhookHandler() (http.HandlerFunc, error) {
 
 ## Documentation & Links
 
+- **SDK Changelog:** [CHANGELOG.md](CHANGELOG.md)
 - **End-to-End Developer Quickstart:** [docs/guides/quickstart.md](../../docs/guides/quickstart.md)
 - **Webhook Signature Verification Guide:** [docs/guides/webhook-signature-verification.md](../../docs/guides/webhook-signature-verification.md)
 - **Runnable Go Webhook Receiver Example:** [examples/webhook-receiver/README.md](../../examples/webhook-receiver/README.md)

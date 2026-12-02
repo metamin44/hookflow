@@ -504,3 +504,16 @@ func TestOptionsValidationAndSecretRedaction(t *testing.T) {
 		t.Fatal("verifier string formatting exposed secret material")
 	}
 }
+
+func TestVerifyRequestNilRequestAndBody(t *testing.T) {
+	verifier, err := NewVerifier(syntheticSecret(0x88))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := verifier.VerifyRequest(nil); !errors.Is(err, ErrInvalidSignature) {
+		t.Fatalf("VerifyRequest(nil) err = %v, want %v", err, ErrInvalidSignature)
+	}
+	if _, err := verifier.VerifyRequest(&http.Request{}); !errors.Is(err, ErrInvalidSignature) {
+		t.Fatalf("VerifyRequest(nil Body) err = %v, want %v", err, ErrInvalidSignature)
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -762,5 +763,357 @@ func TestPhase16BAuditLogsAndIterator(t *testing.T) {
 	}
 	if _, err := client.ListAuditLogs(ctx, "../bad", nil); !errors.Is(err, ErrInvalidID) {
 		t.Fatalf("invalid org id err = %v, want %v", err, ErrInvalidID)
+	}
+}
+
+func TestPhase16CIteratorTerminationAndSafety(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("repeated cursor stops with ErrPaginationStalled", func(t *testing.T) {
+		var calls atomic.Int32
+		client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+			n := calls.Add(1)
+			switch n {
+			case 1:
+				_, _ = w.Write([]byte(`{"events":[{"id":"` + testEventID + `","type":"a.b","received_at":"2026-12-01T00:00:00Z","created_at":"2026-12-01T00:00:00Z","delivery_summary":{}}],"next_cursor":"cur_same"}`))
+			case 2:
+				_, _ = w.Write([]byte(`{"events":[{"id":"` + testEventID + `","type":"a.b","received_at":"2026-12-01T00:00:00Z","created_at":"2026-12-01T00:00:00Z","delivery_summary":{}}],"next_cursor":"cur_same"}`))
+			default:
+				t.Fatalf("unexpected extra page fetch #%d after repeated cursor", n)
+			}
+		})
+
+		var got int
+		var gotErr error
+		for _, err := range client.EventsIter(ctx, nil) {
+			if err != nil {
+				gotErr = err
+				break
+			}
+			got++
+		}
+		if !errors.Is(gotErr, ErrPaginationStalled) {
+			t.Fatalf("err = %v, want %v", gotErr, ErrPaginationStalled)
+		}
+		if got != 2 || calls.Load() != 2 {
+			t.Fatalf("got=%d calls=%d, want 2/2", got, calls.Load())
+		}
+	})
+
+	t.Run("empty page with non-empty cursor stops with ErrPaginationStalled", func(t *testing.T) {
+		var calls atomic.Int32
+		client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			_, _ = w.Write([]byte(`{"deliveries":[],"next_cursor":"cur_ghost"}`))
+		})
+
+		var gotErr error
+		for _, err := range client.DeliveriesIter(ctx, nil) {
+			if err != nil {
+				gotErr = err
+				break
+			}
+			t.Fatal("did not expect delivery items from empty page")
+		}
+		if !errors.Is(gotErr, ErrPaginationStalled) {
+			t.Fatalf("err = %v, want %v", gotErr, ErrPaginationStalled)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("calls = %d, want 1", calls.Load())
+		}
+	})
+
+	t.Run("early break prevents fetching subsequent pages", func(t *testing.T) {
+		var calls atomic.Int32
+		client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) > 1 {
+				t.Fatalf("unexpected second page fetch after caller broke early")
+			}
+			_, _ = w.Write([]byte(`{"endpoints":[{"id":"` + testEndpointID + `","name":"ep1","description":null,"url":"https://example.test/a","status":"active","signing_scheme":"hmac_sha256","http_headers":{}},{"id":"` + testSubID + `","name":"ep2","description":null,"url":"https://example.test/b","status":"active","signing_scheme":"hmac_sha256","http_headers":{}}],"next_cursor":"cur_2"}`))
+		})
+
+		var seen []string
+		for ep, err := range client.EndpointsIter(ctx, testOrgID, nil) {
+			if err != nil {
+				t.Fatalf("EndpointsIter: %v", err)
+			}
+			seen = append(seen, ep.ID)
+			break
+		}
+		if len(seen) != 1 || calls.Load() != 1 {
+			t.Fatalf("seen=%v calls=%d, want 1/1", seen, calls.Load())
+		}
+	})
+
+	t.Run("context canceled between pages stops before next HTTP call", func(t *testing.T) {
+		iterCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var calls atomic.Int32
+		client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) > 1 {
+				t.Fatal("unexpected HTTP call after context cancellation")
+			}
+			_, _ = w.Write([]byte(`{"audit_logs":[{"id":"019372a0-4c6a-7000-8000-000000000501","actor_type":"api_key","actor_id":null,"action":"endpoint.updated","target_type":"endpoint","target_id":null,"ip":null,"user_agent":null,"metadata":{},"occurred_at":"2026-12-01T12:00:00Z"}],"next_cursor":"cur_next"}`))
+		})
+
+		var count int
+		var gotErr error
+		for _, err := range client.AuditLogsIter(iterCtx, testOrgID, nil) {
+			if err != nil {
+				gotErr = err
+				break
+			}
+			count++
+			cancel()
+		}
+		if !errors.Is(gotErr, context.Canceled) {
+			t.Fatalf("err = %v, want %v", gotErr, context.Canceled)
+		}
+		if count != 1 || calls.Load() != 1 {
+			t.Fatalf("count=%d calls=%d, want 1/1", count, calls.Load())
+		}
+	})
+
+	t.Run("all remaining iterators propagate stall errors cleanly", func(t *testing.T) {
+		client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.Contains(r.URL.Path, "/attempts"):
+				_, _ = w.Write([]byte(`{"attempts":[],"next_cursor":"cur_a"}`))
+			case strings.Contains(r.URL.Path, "/endpoints/") && strings.HasSuffix(r.URL.Path, "/subscriptions"):
+				_, _ = w.Write([]byte(`{"subscriptions":[],"next_cursor":"cur_s"}`))
+			case strings.HasSuffix(r.URL.Path, "/subscriptions"):
+				_, _ = w.Write([]byte(`{"subscriptions":[],"next_cursor":"cur_o"}`))
+			default:
+				t.Fatalf("unexpected path %s", r.URL.Path)
+			}
+		})
+		for _, seq := range []func() error{
+			func() error {
+				for _, err := range client.DeliveryAttemptsIter(ctx, testDeliveryID, nil) {
+					return err
+				}
+				return nil
+			},
+			func() error {
+				for _, err := range client.EndpointSubscriptionsIter(ctx, testOrgID, testEndpointID, nil) {
+					return err
+				}
+				return nil
+			},
+			func() error {
+				for _, err := range client.OrganizationSubscriptionsIter(ctx, testOrgID, nil) {
+					return err
+				}
+				return nil
+			},
+		} {
+			if err := seq(); !errors.Is(err, ErrPaginationStalled) {
+				t.Fatalf("iterator err = %v, want %v", err, ErrPaginationStalled)
+			}
+		}
+	})
+}
+
+func TestPhase16CValidationAndNilClient(t *testing.T) {
+	if DefaultUserAgent != "hookflow-sdk-go/0.2.0" {
+		t.Fatalf("DefaultUserAgent = %q, want hookflow-sdk-go/0.2.0", DefaultUserAgent)
+	}
+
+	ctx := context.Background()
+
+	// Nil *Client fails safely without panicking.
+	var nilClient *Client
+	if _, err := nilClient.HealthLive(ctx); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("nil client HealthLive err = %v, want %v", err, ErrInvalidRequest)
+	}
+	if _, err := nilClient.ListEndpoints(ctx, testOrgID); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("nil client ListEndpoints err = %v, want %v", err, ErrInvalidRequest)
+	}
+
+	// User-Agent validation.
+	for _, badUA := range []string{"", "   ", "agent\tbad", "agent\x7f", strings.Repeat("a", MaxUserAgentBytes+1)} {
+		if _, err := NewClient("https://api.example.test", testAPIKey, WithUserAgent(badUA)); !errors.Is(err, ErrInvalidOption) {
+			t.Fatalf("WithUserAgent(%q) err = %v, want %v", badUA, err, ErrInvalidOption)
+		}
+	}
+	validMaxUA := strings.Repeat("a", MaxUserAgentBytes)
+	if c, err := NewClient("https://api.example.test", testAPIKey, WithUserAgent(validMaxUA)); err != nil || c.userAgent != validMaxUA {
+		t.Fatalf("WithUserAgent(512) = (%v, %v)", c, err)
+	}
+
+	var calls atomic.Int32
+	client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		switch r.URL.Path {
+		case "/v1/events":
+			if r.URL.Query().Has("page_size") {
+				t.Errorf("zero page_size should be omitted, got %q", r.URL.RawQuery)
+			}
+			_, _ = w.Write([]byte(`{"events":[]}`))
+		case "/v1/organizations/" + testOrgID + "/operations/endpoints":
+			if got := r.URL.Query().Get("limit"); got != "25" && got != "" {
+				t.Errorf("unexpected limit %q", got)
+			}
+			_, _ = w.Write([]byte(`{"window":{"from":"2026-12-01T00:00:00Z","to":"2026-12-02T00:00:00Z","seconds":86400},"endpoints":[],"limit":25,"truncated":false,"observed_at":"2026-12-02T00:00:00Z"}`))
+		default:
+			t.Fatalf("unexpected HTTP request %s %s", r.Method, r.URL.Path)
+		}
+	})
+
+	// Path traversal and control character IDs must fail before HTTP.
+	for _, badID := range []string{"", " ", "\t", ".", "..", "a/b", `a\b`, "a?b", "a#b", "a\x1fb"} {
+		if _, err := client.GetEndpoint(ctx, badID, testEndpointID); !errors.Is(err, ErrInvalidID) {
+			t.Fatalf("bad org id %q err = %v, want %v", badID, err, ErrInvalidID)
+		}
+	}
+
+	// If-Match control character rejection before HTTP.
+	for _, badIfMatch := range []string{"\"hf1-abc\"\r\nX-Injected: 1", "\"hf1-\tabc\"", "\"hf1-\x00\""} {
+		if _, err := client.PatchEndpoint(ctx, testOrgID, testEndpointID, badIfMatch, PatchEndpointRequest{}); !errors.Is(err, ErrInvalidRequest) {
+			t.Fatalf("PatchEndpoint bad If-Match err = %v, want %v", err, ErrInvalidRequest)
+		}
+		if _, err := client.RotateEndpointSecret(ctx, testOrgID, testEndpointID, badIfMatch); !errors.Is(err, ErrInvalidRequest) {
+			t.Fatalf("RotateEndpointSecret bad If-Match err = %v, want %v", err, ErrInvalidRequest)
+		}
+		if _, err := client.PutOrganizationSubscription(ctx, testOrgID, PutOrganizationSubscriptionRequest{Plan: PlanFree, Status: OrgSubscriptionStatusActive}, badIfMatch); !errors.Is(err, ErrInvalidRequest) {
+			t.Fatalf("PutOrganizationSubscription bad If-Match err = %v, want %v", err, ErrInvalidRequest)
+		}
+	}
+
+	// Negative PageSize / Limit rejected before HTTP across all list endpoints.
+	if _, err := client.ListEvents(ctx, &ListEventsOptions{PageSize: -1}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("ListEvents negative PageSize err = %v, want %v", err, ErrInvalidRequest)
+	}
+	if _, err := client.ListDeliveries(ctx, &ListDeliveriesOptions{PageSize: -1}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("ListDeliveries negative PageSize err = %v, want %v", err, ErrInvalidRequest)
+	}
+	if _, err := client.ListDeliveryAttempts(ctx, testDeliveryID, &ListDeliveryAttemptsOptions{PageSize: -1}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("ListDeliveryAttempts negative PageSize err = %v, want %v", err, ErrInvalidRequest)
+	}
+	if _, err := client.ListEndpointsPage(ctx, testOrgID, &ListEndpointsOptions{PageSize: -1}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("ListEndpointsPage negative PageSize err = %v, want %v", err, ErrInvalidRequest)
+	}
+	if _, err := client.ListEndpointSubscriptionsPage(ctx, testOrgID, testEndpointID, &ListEndpointSubscriptionsOptions{PageSize: -1}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("ListEndpointSubscriptionsPage negative PageSize err = %v, want %v", err, ErrInvalidRequest)
+	}
+	if _, err := client.ListOrganizationSubscriptionsPage(ctx, testOrgID, &ListOrganizationSubscriptionsOptions{PageSize: -1}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("ListOrganizationSubscriptionsPage negative PageSize err = %v, want %v", err, ErrInvalidRequest)
+	}
+	if _, err := client.ListAuditLogs(ctx, testOrgID, &ListAuditLogsOptions{PageSize: -1}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("ListAuditLogs negative PageSize err = %v, want %v", err, ErrInvalidRequest)
+	}
+	if _, err := client.GetOperationalEndpointHealth(ctx, testOrgID, &OperationalEndpointHealthOptions{Limit: -1}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("GetOperationalEndpointHealth negative Limit err = %v, want %v", err, ErrInvalidRequest)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("validation failures triggered %d unexpected HTTP calls", calls.Load())
+	}
+
+	// Zero PageSize omits param; positive Limit is sent.
+	if _, err := client.ListEvents(ctx, &ListEventsOptions{PageSize: 0}); err != nil {
+		t.Fatalf("ListEvents zero PageSize: %v", err)
+	}
+	if _, err := client.GetOperationalEndpointHealth(ctx, testOrgID, &OperationalEndpointHealthOptions{Limit: 0}); err != nil {
+		t.Fatalf("GetOperationalEndpointHealth zero Limit: %v", err)
+	}
+	if _, err := client.GetOperationalEndpointHealth(ctx, testOrgID, &OperationalEndpointHealthOptions{Limit: 25}); err != nil {
+		t.Fatalf("GetOperationalEndpointHealth positive Limit: %v", err)
+	}
+}
+
+func TestPhase16CRetryBackoffAndAPIErrorHelpers(t *testing.T) {
+	// HTTP-date Retry-After capped by MaxBackoff.
+	var delays []time.Duration
+	var attempts atomic.Int32
+	client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) == 1 {
+			w.Header().Set("Retry-After", time.Now().Add(30*time.Second).UTC().Format(http.TimeFormat))
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"status":429,"code":"rate_limited","detail":"slow down"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}, WithGETRetryPolicy(RetryPolicy{
+		MaxRetries:     1,
+		InitialBackoff: 50 * time.Millisecond,
+		MaxBackoff:     120 * time.Millisecond,
+	}))
+	client.sleep = func(_ context.Context, d time.Duration) error {
+		delays = append(delays, d)
+		return nil
+	}
+	if _, err := client.HealthReady(context.Background()); err != nil {
+		t.Fatalf("HealthReady retry failed: %v", err)
+	}
+	if len(delays) != 1 || delays[0] != 120*time.Millisecond {
+		t.Fatalf("retry delays = %v, want [120ms]", delays)
+	}
+
+	// Cancellation during retry sleep stops retrying immediately.
+	retryCtx, cancel := context.WithCancel(context.Background())
+	clientCancel := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"status":"unavailable"}`))
+	}, WithGETRetryPolicy(RetryPolicy{
+		MaxRetries:     2,
+		InitialBackoff: 200 * time.Millisecond,
+		MaxBackoff:     500 * time.Millisecond,
+	}))
+	cancel()
+	if _, err := clientCancel.HealthReady(retryCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled retry err = %v, want %v", err, context.Canceled)
+	}
+
+	// APIError nil receiver and status helpers.
+	var nilErr *APIError
+	if nilErr.Error() != "<nil>" || nilErr.IsBadRequest() || nilErr.IsTooManyRequests() {
+		t.Fatalf("nil APIError helper behaved unexpectedly: %q bad=%t 429=%t", nilErr.Error(), nilErr.IsBadRequest(), nilErr.IsTooManyRequests())
+	}
+	badReq := &APIError{StatusCode: http.StatusBadRequest, Code: "invalid_cursor", Detail: "bad"}
+	rateErr := &APIError{StatusCode: http.StatusTooManyRequests, Code: "rate_limited"}
+	if !badReq.IsBadRequest() || !IsBadRequest(badReq) || IsTooManyRequests(badReq) {
+		t.Fatal("400 helpers failed")
+	}
+	if !rateErr.IsTooManyRequests() || !IsTooManyRequests(rateErr) || IsBadRequest(rateErr) {
+		t.Fatal("429 helpers failed")
+	}
+
+	// Non-JSON 5xx fallback body still populates StatusCode and preserves secret safety.
+	fallbackClient := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte("upstream plain-text gateway error"))
+	})
+	_, err := fallbackClient.HealthLive(context.Background())
+	apiErr, ok := AsAPIError(err)
+	if !ok || apiErr.StatusCode != http.StatusBadGateway || apiErr.Code != "" {
+		t.Fatalf("non-JSON fallback = (%+v, %t)", apiErr, ok)
+	}
+}
+
+func TestPhase16CConcurrentClientSafety(t *testing.T) {
+	client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("User-Agent") != DefaultUserAgent {
+			t.Errorf("User-Agent = %q, want %q", r.Header.Get("User-Agent"), DefaultUserAgent)
+		}
+		_, _ = w.Write([]byte(`{"endpoints":[]}`))
+	})
+
+	const workers = 16
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := client.ListEndpoints(context.Background(), testOrgID)
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent ListEndpoints failed: %v", err)
+		}
 	}
 }

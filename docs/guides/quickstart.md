@@ -155,10 +155,10 @@ Or run `examples/webhook-receiver` with a synthetic 32-byte base64 secret (`whse
 
 ## 8. Create an Endpoint, Capture Its Secret, and Subscribe (Go SDK)
 
-Install the published standalone zero-dependency Go SDK (`v0.1.1`, requires Go 1.26+):
+Install the published standalone zero-dependency Go SDK (`v0.2.0`, module tag `sdk/go/v0.2.0`, requires Go 1.26+):
 
 ```bash
-go get github.com/metamin44/hookflow/sdk/go@v0.1.1
+go get github.com/metamin44/hookflow/sdk/go@v0.2.0
 ```
 
 Example Go flow (create endpoint, capture one-time `whsec_` secret, subscribe to `order.created`, ingest an event with an explicit `Idempotency-Key`, and inspect history):

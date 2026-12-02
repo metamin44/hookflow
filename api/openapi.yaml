@@ -23,6 +23,7 @@ info:
     - `deliveries:read` — Read events, deliveries, and delivery attempts (independent).
     - `deliveries:retry` — Manually create a new delivery generation from a terminal failed delivery (independent; does **not** imply `deliveries:read`).
     - `operations:read` — Read derived operational overview and endpoint health aggregates (independent).
+    - `audit:read` — Read organization audit logs (independent).
 
     Cross-tenant resource access and invalid UUID path parameters uniformly
     return `404` (`code: "not_found"`).
@@ -72,6 +73,8 @@ servers:
     description: Local development API server (default HOOKFLOW_API_ADDR=:8080)
 
 tags:
+  - name: Audit Logs
+    description: Organization administrative audit trail queries.
   - name: Deliveries
     description: Delivery history, attempt logs, and manual delivery retries.
   - name: Endpoint Subscriptions
@@ -1411,6 +1414,97 @@ paths:
                 $ref: "#/components/schemas/OperationalEndpointHealthResponse"
         "400":
           description: Unknown/duplicate parameter, invalid `window`, or invalid `limit` (`invalid_limit`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/ForbiddenScope"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/organizations/{organization_id}/audit-logs:
+    get:
+      operationId: listAuditLogs
+      summary: List organization audit logs
+      description: |
+        Returns one newest-first (`occurred_at DESC, id DESC`) keyset-paginated
+        page of immutable, organization-scoped administrative audit trail
+        entries. Supports optional filtering by action, actor, strict allowlisted
+        target resource, and half-open `[occurred_from, occurred_to)` UTC time
+        window. Passing `target_id` requires `target_type`. Client `ip` (host
+        notation) and `user_agent` fields are exposed exclusively through this
+        endpoint.
+
+        **Required scope:** `audit:read` (independent; never implied by other scopes).
+      tags:
+        - Audit Logs
+      security:
+        - BearerAuth: []
+      x-required-scopes:
+        - audit:read
+      parameters:
+        - $ref: "#/components/parameters/OrganizationIDPath"
+        - name: action
+          in: query
+          description: Filter audit entries matching this exact lowercase administrative action string.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 120
+            pattern: "^[a-z0-9_.-]+$"
+        - name: actor_type
+          in: query
+          description: Filter audit entries by recorded actor category.
+          schema:
+            $ref: "#/components/schemas/AuditActorType"
+        - name: actor_id
+          in: query
+          description: Filter audit entries by canonical lowercase acting entity UUID.
+          schema:
+            $ref: "#/components/schemas/CanonicalUUID"
+        - name: target_type
+          in: query
+          description: Filter audit entries by strict allowlisted target resource category.
+          schema:
+            $ref: "#/components/schemas/AuditTargetType"
+        - name: target_id
+          in: query
+          description: Filter audit entries by canonical lowercase target entity UUID (requires `target_type`).
+          schema:
+            $ref: "#/components/schemas/CanonicalUUID"
+        - name: occurred_from
+          in: query
+          description: Inclusive RFC 3339 lower bound on audit event `occurred_at`.
+          schema:
+            type: string
+            format: date-time
+        - name: occurred_to
+          in: query
+          description: Exclusive RFC 3339 upper bound on audit event `occurred_at` (must be later than `occurred_from`).
+          schema:
+            type: string
+            format: date-time
+        - $ref: "#/components/parameters/CursorQuery"
+        - $ref: "#/components/parameters/PageSizeQuery"
+      responses:
+        "200":
+          description: One keyset-paginated page of organization audit log entries.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuditLogListResponse"
+        "400":
+          description: Invalid or unknown query filter, missing `target_type` for `target_id`, invalid page size, or invalid cursor.
           content:
             application/problem+json:
               schema:
@@ -2885,3 +2979,92 @@ components:
         observed_at:
           type: string
           format: date-time
+
+    AuditActorType:
+      type: string
+      description: Actor category stored on an administrative audit log row.
+      enum:
+        - user
+        - api_key
+        - system
+        - service
+
+    AuditTargetType:
+      type: string
+      description: Strict Phase 16B allowlisted target resource categories in `audit_logs`.
+      enum:
+        - endpoint
+        - endpoint_subscription
+        - organization_subscription
+        - api_key
+        - delivery
+
+    AuditLog:
+      type: object
+      description: Organization-scoped administrative audit trail entry without tenant ID exposure.
+      additionalProperties: false
+      required:
+        - id
+        - actor_type
+        - actor_id
+        - action
+        - target_type
+        - target_id
+        - ip
+        - user_agent
+        - metadata
+        - occurred_at
+      properties:
+        id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        actor_type:
+          $ref: "#/components/schemas/AuditActorType"
+        actor_id:
+          type:
+            - string
+            - "null"
+          format: uuid
+        action:
+          type: string
+          minLength: 1
+          maxLength: 120
+        target_type:
+          type:
+            - string
+            - "null"
+        target_id:
+          type:
+            - string
+            - "null"
+          format: uuid
+        ip:
+          type:
+            - string
+            - "null"
+          description: Client IP formatted in host notation (no CIDR prefix).
+        user_agent:
+          type:
+            - string
+            - "null"
+          maxLength: 512
+        metadata:
+          type: object
+          description: Non-sensitive administrative diff/attribute metadata object.
+          additionalProperties: true
+        occurred_at:
+          type: string
+          format: date-time
+
+    AuditLogListResponse:
+      type: object
+      description: Keyset-paginated newest-first page of organization audit log entries.
+      additionalProperties: false
+      required:
+        - audit_logs
+      properties:
+        audit_logs:
+          type: array
+          items:
+            $ref: "#/components/schemas/AuditLog"
+        next_cursor:
+          type: string

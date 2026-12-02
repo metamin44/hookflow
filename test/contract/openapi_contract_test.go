@@ -28,6 +28,7 @@ import (
 	eventapp "github.com/metamin44/hookflow/internal/app/event"
 	"github.com/metamin44/hookflow/internal/app/management"
 	"github.com/metamin44/hookflow/internal/modules/apikey"
+	"github.com/metamin44/hookflow/internal/modules/audit"
 	"github.com/metamin44/hookflow/internal/modules/endpoint"
 	"github.com/metamin44/hookflow/internal/modules/history"
 	"github.com/metamin44/hookflow/internal/modules/orgsubscription"
@@ -178,6 +179,7 @@ func TestOpenAPIStructureRefsAndLiveRouterParity(t *testing.T) {
 		"/v1/organizations/{organization_id}/subscriptions":                                           true,
 		"/v1/organizations/{organization_id}/operations/overview":                                     true,
 		"/v1/organizations/{organization_id}/operations/endpoints":                                    true,
+		"/v1/organizations/{organization_id}/audit-logs":                                              true,
 	}
 
 	if len(doc.Paths) != len(expectedPaths) {
@@ -247,8 +249,8 @@ func TestOpenAPIStructureRefsAndLiveRouterParity(t *testing.T) {
 		}
 	}
 
-	if totalOps != 24 {
-		t.Fatalf("total OpenAPI HTTP operations = %d, want 24", totalOps)
+	if totalOps != 25 {
+		t.Fatalf("total OpenAPI HTTP operations = %d, want 25", totalOps)
 	}
 
 	// Verify outbound webhook documentation headers match server constants.
@@ -257,8 +259,71 @@ func TestOpenAPIStructureRefsAndLiveRouterParity(t *testing.T) {
 	// Verify Phase 16A pagination, filtering, and total endpoint cap parity.
 	verifyPhase16APaginationAndCapSpec(t, doc)
 
+	// Verify Phase 16B audit log read API specification parity.
+	verifyPhase16BAuditLogSpec(t, doc)
+
 	// Verify Go domain struct JSON tags match OpenAPI schema properties (zero drift).
 	verifySchemaFieldParity(t, doc.Components["schemas"])
+}
+
+func verifyPhase16BAuditLogSpec(t *testing.T, doc openAPIDoc) {
+	t.Helper()
+	const auditPath = "/v1/organizations/{organization_id}/audit-logs"
+	pathItem, ok := doc.Paths[auditPath]
+	if !ok {
+		t.Fatalf("OpenAPI missing %s", auditPath)
+	}
+	if _, hasSingle := doc.Paths[auditPath+"/{audit_log_id}"]; hasSingle {
+		t.Fatal("Phase 16B must not expose a single-record audit log GET endpoint")
+	}
+	op, ok := pathItem["get"].(map[string]any)
+	if !ok {
+		t.Fatalf("OpenAPI %s missing GET operation", auditPath)
+	}
+	if len(pathItem) != 1 {
+		t.Fatalf("OpenAPI %s must be GET-only, got methods %v", auditPath, pathItem)
+	}
+	rawScopes, _ := op["x-required-scopes"].([]any)
+	if !slices.Equal(rawScopes, []any{apikey.ScopeAuditRead}) {
+		t.Fatalf("%s x-required-scopes = %v, want [%s]", auditPath, rawScopes, apikey.ScopeAuditRead)
+	}
+	var refs []string
+	var names []string
+	for _, rawParam := range op["parameters"].([]any) {
+		m, ok := rawParam.(map[string]any)
+		if !ok {
+			continue
+		}
+		if ref, ok := m["$ref"].(string); ok {
+			refs = append(refs, ref)
+		}
+		if name, ok := m["name"].(string); ok {
+			names = append(names, name)
+		}
+	}
+	for _, wantRef := range []string{
+		"#/components/parameters/OrganizationIDPath",
+		"#/components/parameters/CursorQuery",
+		"#/components/parameters/PageSizeQuery",
+	} {
+		if !slices.Contains(refs, wantRef) {
+			t.Fatalf("%s missing parameter ref %s (have %v)", auditPath, wantRef, refs)
+		}
+	}
+	for _, wantName := range []string{
+		"action", "actor_type", "actor_id", "target_type", "target_id", "occurred_from", "occurred_to",
+	} {
+		if !slices.Contains(names, wantName) {
+			t.Fatalf("%s missing filter parameter %s (have %v)", auditPath, wantName, names)
+		}
+	}
+	if _, has400 := op["responses"].(map[string]any)["400"]; !has400 {
+		t.Fatalf("%s missing 400 response", auditPath)
+	}
+	auditSchema := doc.Components["schemas"]["AuditLog"].(map[string]any)
+	if props, _ := auditSchema["properties"].(map[string]any); props["organization_id"] != nil {
+		t.Fatal("AuditLog OpenAPI schema must not expose organization_id")
+	}
 }
 
 func verifyPhase16APaginationAndCapSpec(t *testing.T, doc openAPIDoc) {
@@ -354,6 +419,7 @@ func verifyOperationMetadata(t *testing.T, method, pathTemplate string, op map[s
 		apikey.ScopeDeliveriesRead:  true,
 		apikey.ScopeDeliveriesRetry: true,
 		apikey.ScopeOperationsRead:  true,
+		apikey.ScopeAuditRead:       true,
 	}
 	for _, s := range rawScopes {
 		name, _ := s.(string)
@@ -420,6 +486,9 @@ func verifySchemaFieldParity(t *testing.T, schemas map[string]any) {
 		{"OperationalOverview", reflect.TypeOf(hookflow.OperationalOverview{})},
 		{"OperationalEndpointHealth", reflect.TypeOf(hookflow.OperationalEndpointHealth{})},
 		{"OperationalEndpointHealthResponse", reflect.TypeOf(hookflow.OperationalEndpointHealthResponse{})},
+		{"AuditLog", reflect.TypeOf(audit.Entry{})},
+		{"AuditLog", reflect.TypeOf(hookflow.AuditLog{})},
+		{"AuditLogListResponse", reflect.TypeOf(hookflow.AuditLogList{})},
 	}
 
 	for _, pair := range pairs {

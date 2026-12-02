@@ -25,6 +25,10 @@ const (
 	// ScopeOperationsRead grants the derived operational overview and
 	// endpoint-health routes. It is independent of delivery history.
 	ScopeOperationsRead = "operations:read"
+	// ScopeAuditRead grants read-only access to the organization audit log
+	// list. It is independent: no other scope implies it and it implies no other
+	// scope.
+	ScopeAuditRead = "audit:read"
 )
 
 // Set is a parsed scope grant. On persisted rows, an empty slice represents
@@ -40,6 +44,7 @@ type Set struct {
 	deliveriesRead  bool
 	deliveriesRetry bool
 	operationsRead  bool
+	auditRead       bool
 }
 
 // Parse interprets persisted scope values for authentication. An empty slice
@@ -102,6 +107,8 @@ func applyScope(set *Set, scope string) bool {
 		set.deliveriesRetry = true
 	case ScopeOperationsRead:
 		set.operationsRead = true
+	case ScopeAuditRead:
+		set.auditRead = true
 	default:
 		return false
 	}
@@ -138,9 +145,13 @@ func (s Set) AllowsDeliveriesRetry() bool { return s.deliveriesRetry }
 // independent: no other scope implies it and it implies no other scope.
 func (s Set) AllowsOperationsRead() bool { return s.operationsRead }
 
+// AllowsAuditRead reports the audit:read capability. It is independent: no
+// other scope implies it and it implies no other scope.
+func (s Set) AllowsAuditRead() bool { return s.auditRead }
+
 // CanonicalStrings renders the granted scopes in the approved storage form.
 func (s Set) CanonicalStrings() []string {
-	granted := make([]string, 0, 9)
+	granted := make([]string, 0, 10)
 	if s.eventsWrite {
 		granted = append(granted, ScopeEventsWrite)
 	}
@@ -167,6 +178,9 @@ func (s Set) CanonicalStrings() []string {
 	}
 	if s.operationsRead {
 		granted = append(granted, ScopeOperationsRead)
+	}
+	if s.auditRead {
+		granted = append(granted, ScopeAuditRead)
 	}
 	slices.Sort(granted)
 	return granted

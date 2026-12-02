@@ -103,6 +103,33 @@ func TestCursorStringValueRoundTrip(t *testing.T) {
 	}
 }
 
+func TestCursorAuditLogsRoundTrip(t *testing.T) {
+	codec := testCodec(t, "whf_test_token")
+	occurredAt := time.Date(2026, 12, 1, 10, 0, 0, 123000, time.UTC)
+	fp := Fingerprint(CursorAuditLogs, "endpoint.created", "", "", "", "", "", "")
+	value, err := codec.Encode(Cursor{
+		Kind:           CursorAuditLogs,
+		OrganizationID: "0190f5b0-0000-7000-8000-000000000001",
+		Filters:        fp,
+		Time:           occurredAt,
+		ID:             "0190f5b0-0000-7000-8000-000000000002",
+	})
+	if err != nil {
+		t.Fatalf("Encode() = %v", err)
+	}
+	decoded, err := codec.Decode(value)
+	if err != nil {
+		t.Fatalf("Decode() = %v", err)
+	}
+	if decoded.Kind != CursorAuditLogs ||
+		decoded.OrganizationID != "0190f5b0-0000-7000-8000-000000000001" ||
+		decoded.Filters != fp ||
+		!decoded.Time.Equal(occurredAt) ||
+		decoded.ID != "0190f5b0-0000-7000-8000-000000000002" {
+		t.Fatalf("decoded cursor = %+v", decoded)
+	}
+}
+
 func TestNewCodecRequiresLongKey(t *testing.T) {
 	if _, err := NewCodec(make([]byte, 31)); err == nil {
 		t.Fatal("short cursor key was accepted")

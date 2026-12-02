@@ -19,6 +19,7 @@ func TestParseScopes(t *testing.T) {
 		deliveries   bool
 		retry        bool
 		operations   bool
+		auditRead    bool
 		canon        []string
 	}{
 		{
@@ -150,6 +151,24 @@ func TestParseScopes(t *testing.T) {
 			input: []string{"operations:*"},
 			canon: []string{},
 		},
+		{
+			name:      "audit read is independent",
+			input:     []string{ScopeAuditRead},
+			auditRead: true,
+			canon:     []string{ScopeAuditRead},
+		},
+		{
+			name:       "audit read and operations read are distinct",
+			input:      []string{ScopeAuditRead, ScopeOperationsRead},
+			operations: true,
+			auditRead:  true,
+			canon:      []string{ScopeAuditRead, ScopeOperationsRead},
+		},
+		{
+			name:  "audit wildcard persisted scope grants zero privileges",
+			input: []string{"audit:*"},
+			canon: []string{},
+		},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -181,6 +200,9 @@ func TestParseScopes(t *testing.T) {
 			if set.AllowsOperationsRead() != testCase.operations {
 				t.Fatalf("AllowsOperationsRead() = %v, want %v", set.AllowsOperationsRead(), testCase.operations)
 			}
+			if set.AllowsAuditRead() != testCase.auditRead {
+				t.Fatalf("AllowsAuditRead() = %v, want %v", set.AllowsAuditRead(), testCase.auditRead)
+			}
 			if got := set.CanonicalStrings(); !reflect.DeepEqual(got, testCase.canon) {
 				t.Fatalf("CanonicalStrings() = %v, want %v", got, testCase.canon)
 			}
@@ -199,11 +221,12 @@ func TestParseStrictScopes(t *testing.T) {
 		{"single scope", []string{ScopeEndpointsRead}, []string{ScopeEndpointsRead}},
 		{"write implies read", []string{ScopeEndpointsWrite}, []string{ScopeEndpointsRead, ScopeEndpointsWrite}},
 		{"csv with duplicates", []string{" events:write , deliveries:read , events:write "}, []string{ScopeDeliveriesRead, ScopeEventsWrite}},
-		{"all nine scopes", []string{
+		{"all ten scopes", []string{
 			ScopeEventsWrite, ScopeEndpointsRead, ScopeEndpointsWrite, ScopeSecretsRotate,
 			ScopeBillingRead, ScopeBillingWrite, ScopeDeliveriesRead, ScopeDeliveriesRetry, ScopeOperationsRead,
+			ScopeAuditRead,
 		}, []string{
-			ScopeBillingRead, ScopeBillingWrite, ScopeDeliveriesRead, ScopeDeliveriesRetry,
+			ScopeAuditRead, ScopeBillingRead, ScopeBillingWrite, ScopeDeliveriesRead, ScopeDeliveriesRetry,
 			ScopeEndpointsRead, ScopeSecretsRotate, ScopeEndpointsWrite, ScopeEventsWrite, ScopeOperationsRead,
 		}},
 	}

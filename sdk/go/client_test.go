@@ -704,3 +704,63 @@ func TestPhase16APaginationOptionsAndIterators(t *testing.T) {
 		t.Fatalf("OrganizationSubscriptionsIter = %+v", orgSubs)
 	}
 }
+
+func TestPhase16BAuditLogsAndIterator(t *testing.T) {
+	from := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	to := from.Add(24 * time.Hour)
+	client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v1/organizations/"+testOrgID+"/audit-logs" {
+			t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+		q := r.URL.Query()
+		if q.Get("action") != "endpoint.updated" ||
+			q.Get("actor_type") != AuditActorAPIKey ||
+			q.Get("actor_id") != testEventID ||
+			q.Get("target_type") != AuditTargetEndpoint ||
+			q.Get("target_id") != testEndpointID ||
+			q.Get("occurred_from") != from.Format(time.RFC3339Nano) ||
+			q.Get("occurred_to") != to.Format(time.RFC3339Nano) ||
+			q.Get("page_size") != "1" {
+			t.Errorf("unexpected audit logs query %q", r.URL.RawQuery)
+		}
+		switch q.Get("cursor") {
+		case "":
+			_, _ = w.Write([]byte(`{"audit_logs":[{"id":"019372a0-4c6a-7000-8000-000000000501","actor_type":"api_key","actor_id":"` + testEventID + `","action":"endpoint.updated","target_type":"endpoint","target_id":"` + testEndpointID + `","ip":"203.0.113.10","user_agent":"sdk/1.0","metadata":{"fields":["url"]},"occurred_at":"2026-12-01T12:00:00Z"}],"next_cursor":"audit_cur_2"}`))
+		case "audit_cur_2":
+			_, _ = w.Write([]byte(`{"audit_logs":[{"id":"019372a0-4c6a-7000-8000-000000000502","actor_type":"service","actor_id":null,"action":"apikey.revoked","target_type":"api_key","target_id":"` + testEventID + `","ip":null,"user_agent":null,"metadata":{},"occurred_at":"2026-12-01T11:00:00Z"}]}`))
+		default:
+			t.Fatalf("unexpected audit cursor %q", q.Get("cursor"))
+		}
+	})
+
+	ctx := context.Background()
+	opts := &ListAuditLogsOptions{
+		Action:       "endpoint.updated",
+		ActorType:    AuditActorAPIKey,
+		ActorID:      testEventID,
+		TargetType:   AuditTargetEndpoint,
+		TargetID:     testEndpointID,
+		OccurredFrom: &from,
+		OccurredTo:   &to,
+		PageSize:     1,
+	}
+	var entries []AuditLog
+	for item, err := range client.AuditLogsIter(ctx, testOrgID, opts) {
+		if err != nil {
+			t.Fatalf("AuditLogsIter: %v", err)
+		}
+		entries = append(entries, item)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("AuditLogsIter count = %d, want 2", len(entries))
+	}
+	if entries[0].IP == nil || *entries[0].IP != "203.0.113.10" || string(entries[0].Metadata) != `{"fields":["url"]}` {
+		t.Fatalf("unexpected entry[0] = %+v", entries[0])
+	}
+	if entries[1].ActorID != nil || entries[1].IP != nil || string(entries[1].Metadata) != `{}` {
+		t.Fatalf("unexpected entry[1] = %+v", entries[1])
+	}
+	if _, err := client.ListAuditLogs(ctx, "../bad", nil); !errors.Is(err, ErrInvalidID) {
+		t.Fatalf("invalid org id err = %v, want %v", err, ErrInvalidID)
+	}
+}

@@ -2,9 +2,12 @@ package hookflow
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"iter"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 )
 
@@ -265,5 +268,84 @@ func (c *Client) RetryDelivery(ctx context.Context, deliveryID, idempotencyKey s
 	}
 	out.Replayed = meta.statusCode == http.StatusOK || meta.headers.Get("HookFlow-Idempotent-Replay") == "true"
 	out.Location = meta.headers.Get("Location")
+	return &out, nil
+}
+
+// BulkRetryDeliveriesRequest is the payload sent to POST /v1/deliveries/retry.
+type BulkRetryDeliveriesRequest struct {
+	DeliveryIDs []string `json:"delivery_ids"`
+}
+
+// BulkRetrySummary reports aggregate counts across one bulk retry call.
+type BulkRetrySummary struct {
+	Requested int `json:"requested"`
+	Retried   int `json:"retried"`
+	Failed    int `json:"failed"`
+}
+
+// BulkRetryDeliveryResult reports one delivery's outcome in request order.
+type BulkRetryDeliveryResult struct {
+	DeliveryID    string     `json:"delivery_id"`
+	Status        string     `json:"status"`
+	NewDeliveryID string     `json:"new_delivery_id,omitempty"`
+	EventID       string     `json:"event_id,omitempty"`
+	EndpointID    string     `json:"endpoint_id,omitempty"`
+	Generation    int        `json:"generation,omitempty"`
+	State         string     `json:"state,omitempty"`
+	CreatedAt     *time.Time `json:"created_at,omitempty"`
+	ErrorCode     string     `json:"error_code,omitempty"`
+}
+
+// BulkRetryDeliveriesResult is returned by POST /v1/deliveries/retry.
+type BulkRetryDeliveriesResult struct {
+	Summary BulkRetrySummary          `json:"summary"`
+	Results []BulkRetryDeliveryResult `json:"results"`
+	// Replayed is true when HookFlow returned HookFlow-Idempotent-Replay: true.
+	Replayed bool `json:"-"`
+}
+
+// BulkRetryDeliveries calls POST /v1/deliveries/retry (requires scope
+// deliveries:retry). Accepts 1 to 100 non-empty delivery IDs and requires an
+// explicit idempotencyKey.
+func (c *Client) BulkRetryDeliveries(ctx context.Context, deliveryIDs []string, idempotencyKey string) (*BulkRetryDeliveriesResult, error) {
+	if len(deliveryIDs) == 0 || len(deliveryIDs) > 100 {
+		return nil, fmt.Errorf("%w: delivery_ids must contain 1 to 100 entries", ErrInvalidRequest)
+	}
+	seen := make(map[string]struct{}, len(deliveryIDs))
+	for _, id := range deliveryIDs {
+		trimmed := strings.TrimSpace(id)
+		if trimmed == "" || trimmed != id {
+			return nil, fmt.Errorf("%w: delivery_ids entries must be non-empty without surrounding whitespace", ErrInvalidRequest)
+		}
+		if _, dup := seen[id]; dup {
+			return nil, fmt.Errorf("%w: delivery_ids must not contain duplicates", ErrInvalidRequest)
+		}
+		seen[id] = struct{}{}
+	}
+	if err := ValidateIdempotencyKey(idempotencyKey); err != nil {
+		return nil, err
+	}
+	body, err := json.Marshal(BulkRetryDeliveriesRequest{DeliveryIDs: deliveryIDs})
+	if err != nil {
+		return nil, fmt.Errorf("hookflow: marshal bulk retry request: %w", err)
+	}
+	headers := make(http.Header, 1)
+	headers.Set("Idempotency-Key", idempotencyKey)
+
+	meta, err := c.do(ctx, requestSpec{
+		method:        http.MethodPost,
+		path:          "/v1/deliveries/retry",
+		headers:       headers,
+		body:          body,
+		authenticated: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	var out BulkRetryDeliveriesResult
+	if err := decodeJSON(meta.body, &out); err != nil {
+		return nil, err
+	}
+	out.Replayed = meta.headers.Get("HookFlow-Idempotent-Replay") == "true"
 	return &out, nil
 }

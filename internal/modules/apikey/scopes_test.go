@@ -256,6 +256,7 @@ func TestParseStrictScopes(t *testing.T) {
 		{"mixed valid and typo", []string{"events:write,endpoint:read"}},
 		{"wildcard", []string{"*"}},
 		{"resource wildcard", []string{"endpoints:*"}},
+		{"api_keys wildcard", []string{"api_keys:*"}},
 		{"unknown admin scope", []string{"admin"}},
 	}
 	for _, tc := range invalid {
@@ -266,6 +267,49 @@ func TestParseStrictScopes(t *testing.T) {
 			}
 			if got := set.CanonicalStrings(); len(got) != 0 {
 				t.Fatalf("ParseStrict(%v) returned scopes %v on error", tc.input, got)
+			}
+		})
+	}
+}
+
+func TestAPIKeyScopesImplicationAndAttenuation(t *testing.T) {
+	readOnly := Parse([]string{ScopeAPIKeysRead})
+	if !readOnly.AllowsAPIKeysRead() || readOnly.AllowsAPIKeysWrite() {
+		t.Fatalf("api_keys:read set grants wrong capabilities: %+v", readOnly)
+	}
+	if readOnly.AllowsEventsWrite() || readOnly.AllowsEndpointRead() || readOnly.AllowsAuditRead() {
+		t.Fatalf("api_keys:read implied unrelated permissions: %+v", readOnly)
+	}
+
+	writeOnly := Parse([]string{ScopeAPIKeysWrite})
+	if !writeOnly.AllowsAPIKeysRead() || !writeOnly.AllowsAPIKeysWrite() {
+		t.Fatalf("api_keys:write must imply api_keys:read: %+v", writeOnly)
+	}
+	if want := []string{ScopeAPIKeysRead, ScopeAPIKeysWrite}; !reflect.DeepEqual(writeOnly.CanonicalStrings(), want) {
+		t.Fatalf("CanonicalStrings() = %v, want %v", writeOnly.CanonicalStrings(), want)
+	}
+
+	caller := Parse([]string{ScopeAPIKeysWrite, ScopeEndpointsWrite, ScopeDeliveriesRead})
+	for _, tc := range []struct {
+		name      string
+		requested []string
+		wantOK    bool
+	}{
+		{"exact subset endpoints:read", []string{ScopeEndpointsRead}, true},
+		{"write implies read", []string{ScopeEndpointsWrite, ScopeAPIKeysRead}, true},
+		{"equal set", []string{ScopeAPIKeysWrite, ScopeEndpointsWrite, ScopeDeliveriesRead}, true},
+		{"escalate to billing:write", []string{ScopeBillingWrite}, false},
+		{"escalate to events:write", []string{ScopeEventsWrite}, false},
+		{"escalate to endpoints:secrets:rotate", []string{ScopeSecretsRotate}, false},
+		{"escalate to deliveries:retry", []string{ScopeDeliveriesRetry}, false},
+		{"escalate to operations:read", []string{ScopeOperationsRead}, false},
+		{"escalate to audit:read", []string{ScopeAuditRead}, false},
+		{"unknown zero privileges is trivial subset", []string{"*"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := Parse(tc.requested)
+			if got := req.IsSubsetOf(caller); got != tc.wantOK {
+				t.Fatalf("IsSubsetOf(%v) = %v, want %v", tc.requested, got, tc.wantOK)
 			}
 		})
 	}

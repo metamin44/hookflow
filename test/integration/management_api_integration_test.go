@@ -616,7 +616,8 @@ func TestManagementEndpointCredentialHeaderPolicy(t *testing.T) {
 	created := f.createEndpoint(token, `{"name":"orders","url":"https://example.test/hooks","http_headers":{"X-Tenant":"acme"}}`)
 	for _, name := range []string{
 		"X-API-Key", "X-Auth-Token", "X-Client-Secret", "X-Password", "X-Auth", "X-Authentication",
-		"X-Bearer", "X-JWT", "X.Api.Key", "X.Access.Key", "X.Private.Key", "X.Secret.Key", "X-Custom",
+		"X-Bearer", "X-JWT", "X.Api.Key", "X.Access.Key", "X.Private.Key", "X.Secret.Key",
+		"X-Forwarded-For", "X-Real-IP", "X-HookFlow-Delivery-Id", "Content-Type",
 	} {
 		body := fmt.Sprintf(`{"name":"rejected","url":"https://example.test/rejected","http_headers":{%q:%q}}`, name, secretValue)
 		reply := f.do(http.MethodPost, f.endpoints(), token, body)

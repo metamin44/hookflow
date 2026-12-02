@@ -22,11 +22,15 @@ var allowedRoutePatterns = map[string]struct{}{
 	deliveryPath:                  {},
 	attemptsPath:                  {},
 	retryPath:                     {},
+	bulkRetryPath:                 {},
 	endpointsPath:                 {},
 	endpointPath:                  {},
+	endpointTestPath:              {},
 	rotatePath:                    {},
 	subscriptionsPath:             {},
 	subscriptionPath:              {},
+	apiKeysPath:                   {},
+	apiKeyPath:                    {},
 	organizationSubscriptionPath:  {},
 	organizationSubscriptionsPath: {},
 	operationsOverviewPath:        {},
@@ -73,6 +77,9 @@ func (h *Handler) SetMetrics(metrics *observability.Metrics) {
 		return
 	}
 	h.metrics = metrics
+	if h.endpointTestLimiter != nil {
+		h.endpointTestLimiter.metrics = metrics
+	}
 	if metrics == nil {
 		return
 	}

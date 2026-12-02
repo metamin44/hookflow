@@ -7,6 +7,7 @@ import (
 	"iter"
 	"net/http"
 	"net/url"
+	"time"
 )
 
 // Endpoint status constants.
@@ -134,6 +135,24 @@ type RotateEndpointSecretResult struct {
 	Secret string `json:"secret"`
 	// ETag is the updated Contract A strong entity tag.
 	ETag string `json:"-"`
+}
+
+// EndpointTestEventType is the reserved synthetic event type emitted by TestEndpoint.
+const EndpointTestEventType = "hookflow.endpoint.test"
+
+// TestEndpointResult is returned by
+// POST /v1/organizations/{org_id}/endpoints/{endpoint_id}/test.
+type TestEndpointResult struct {
+	EventID    string    `json:"event_id"`
+	DeliveryID string    `json:"delivery_id"`
+	EndpointID string    `json:"endpoint_id"`
+	EventType  string    `json:"event_type"`
+	Status     string    `json:"status"`
+	CreatedAt  time.Time `json:"created_at"`
+	// Replayed is true when HookFlow returned HookFlow-Idempotent-Replay: true.
+	Replayed bool `json:"-"`
+	// Location is the Location response header (/v1/deliveries/{delivery_id}).
+	Location string `json:"-"`
 }
 
 // CreateEndpoint calls POST /v1/organizations/{organization_id}/endpoints
@@ -338,5 +357,41 @@ func (c *Client) RotateEndpointSecret(ctx context.Context, organizationID, endpo
 		return nil, err
 	}
 	out.ETag = meta.headers.Get("ETag")
+	return &out, nil
+}
+
+// TestEndpoint calls POST /v1/organizations/{organization_id}/endpoints/{endpoint_id}/test
+// (requires scope endpoints:write). The caller must supply idempotencyKey explicitly.
+func (c *Client) TestEndpoint(ctx context.Context, organizationID, endpointID, idempotencyKey string) (*TestEndpointResult, error) {
+	orgID, err := validatePathID("organization_id", organizationID)
+	if err != nil {
+		return nil, err
+	}
+	epID, err := validatePathID("endpoint_id", endpointID)
+	if err != nil {
+		return nil, err
+	}
+	if err := ValidateIdempotencyKey(idempotencyKey); err != nil {
+		return nil, err
+	}
+	headers := make(http.Header, 1)
+	headers.Set("Idempotency-Key", idempotencyKey)
+
+	meta, err := c.do(ctx, requestSpec{
+		method:        http.MethodPost,
+		path:          "/v1/organizations/" + orgID + "/endpoints/" + epID + "/test",
+		headers:       headers,
+		body:          []byte("{}"),
+		authenticated: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	var out TestEndpointResult
+	if err := decodeJSON(meta.body, &out); err != nil {
+		return nil, err
+	}
+	out.Replayed = meta.headers.Get("HookFlow-Idempotent-Replay") == "true"
+	out.Location = meta.headers.Get("Location")
 	return &out, nil
 }

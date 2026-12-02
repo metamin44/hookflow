@@ -32,14 +32,15 @@ const (
 
 // Handler mounts the management routes on an http.ServeMux.
 type Handler struct {
-	service        *Service
-	auth           *Authenticator
-	events         EventAcceptor
-	limiter        *RateLimiter
-	trustedProxies []netip.Prefix
-	metrics        *observability.Metrics
-	logger         *slog.Logger
-	mux            *http.ServeMux
+	service             *Service
+	auth                *Authenticator
+	events              EventAcceptor
+	limiter             *RateLimiter
+	endpointTestLimiter *EndpointTestRateLimiter
+	trustedProxies      []netip.Prefix
+	metrics             *observability.Metrics
+	logger              *slog.Logger
+	mux                 *http.ServeMux
 }
 
 // SetTrustedProxyCIDRs configures trusted reverse-proxy CIDRs used for
@@ -79,9 +80,24 @@ func NewHandler(service *Service, auth *Authenticator, events EventAcceptor, log
 	if logger == nil {
 		logger = slog.Default()
 	}
-	h := &Handler{service: service, auth: auth, events: events, logger: logger, mux: http.NewServeMux()}
+	h := &Handler{
+		service:             service,
+		auth:                auth,
+		events:              events,
+		endpointTestLimiter: NewEndpointTestRateLimiter(nil),
+		logger:              logger,
+		mux:                 http.NewServeMux(),
+	}
 	h.routes()
 	return h, nil
+}
+
+// SetEndpointTestRateLimitClock overrides the clock used by the dedicated
+// endpoint test/ping rate limiter (intended for tests).
+func (h *Handler) SetEndpointTestRateLimitClock(now func() time.Time) {
+	if h != nil && h.endpointTestLimiter != nil {
+		h.endpointTestLimiter.SetClock(now)
+	}
 }
 
 // Register mounts the management routes on an existing mux.
@@ -124,16 +140,23 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("GET "+deliveryPath, h.getDelivery)
 	h.mux.HandleFunc("GET "+attemptsPath, h.listDeliveryAttempts)
 	h.mux.HandleFunc("POST "+retryPath, h.retryDelivery)
+	h.mux.HandleFunc("POST "+bulkRetryPath, h.bulkRetryDeliveries)
 
 	h.mux.HandleFunc("POST "+endpointsPath, h.createEndpoint)
 	h.mux.HandleFunc("GET "+endpointsPath, h.listEndpoints)
 	h.mux.HandleFunc("GET "+endpointPath, h.getEndpoint)
 	h.mux.HandleFunc("PATCH "+endpointPath, h.patchEndpoint)
 	h.mux.HandleFunc("DELETE "+endpointPath, h.deleteEndpoint)
+	h.mux.HandleFunc("POST "+endpointTestPath, h.testEndpoint)
 	h.mux.HandleFunc("POST "+rotatePath, h.rotateSecret)
 	h.mux.HandleFunc("GET "+subscriptionsPath, h.listSubscriptions)
 	h.mux.HandleFunc("POST "+subscriptionsPath, h.createSubscription)
 	h.mux.HandleFunc("DELETE "+subscriptionPath, h.deleteSubscription)
+
+	h.mux.HandleFunc("GET "+apiKeysPath, h.listAPIKeys)
+	h.mux.HandleFunc("POST "+apiKeysPath, h.createAPIKey)
+	h.mux.HandleFunc("GET "+apiKeyPath, h.getAPIKey)
+	h.mux.HandleFunc("DELETE "+apiKeyPath, h.revokeAPIKey)
 
 	h.mux.HandleFunc("GET "+organizationSubscriptionPath, h.getOrganizationSubscription)
 	h.mux.HandleFunc("PUT "+organizationSubscriptionPath, h.putOrganizationSubscription)
@@ -146,9 +169,12 @@ func (h *Handler) routes() {
 
 	h.mux.HandleFunc(endpointsPath, h.methodNotAllowed("GET, POST"))
 	h.mux.HandleFunc(endpointPath, h.methodNotAllowed("GET, PATCH, DELETE"))
+	h.mux.HandleFunc(endpointTestPath, h.methodNotAllowed("POST"))
 	h.mux.HandleFunc(rotatePath, h.methodNotAllowed("POST"))
 	h.mux.HandleFunc(subscriptionsPath, h.methodNotAllowed("GET, POST"))
 	h.mux.HandleFunc(subscriptionPath, h.methodNotAllowed("DELETE"))
+	h.mux.HandleFunc(apiKeysPath, h.methodNotAllowed("GET, POST"))
+	h.mux.HandleFunc(apiKeyPath, h.methodNotAllowed("GET, DELETE"))
 	h.mux.HandleFunc(organizationSubscriptionPath, h.methodNotAllowed("GET, PUT, DELETE"))
 	h.mux.HandleFunc(organizationSubscriptionsPath, h.methodNotAllowed("GET"))
 	h.mux.HandleFunc(operationsOverviewPath, h.methodNotAllowed("GET"))
@@ -160,6 +186,12 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc(deliveryPath, h.methodNotAllowed("GET"))
 	h.mux.HandleFunc(attemptsPath, h.methodNotAllowed("GET"))
 	h.mux.HandleFunc(retryPath, h.methodNotAllowed("POST"))
+	for _, method := range []string{
+		http.MethodGet, http.MethodHead, http.MethodPut,
+		http.MethodPatch, http.MethodDelete, http.MethodOptions,
+	} {
+		h.mux.HandleFunc(method+" "+bulkRetryPath, h.methodNotAllowed("POST"))
+	}
 	h.mux.HandleFunc("/", h.unknownRoute)
 }
 

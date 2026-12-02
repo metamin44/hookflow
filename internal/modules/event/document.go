@@ -94,7 +94,7 @@ func parseEnvelope(body []byte) (Document, error) {
 			if value.Kind() != jsontext.KindString {
 				return Document{}, TypeNotString()
 			}
-			if !eventtype.Valid(value.String()) {
+			if !eventtype.Valid(value.String()) || eventtype.IsEndpointTest(value.String()) {
 				return Document{}, InvalidEventType()
 			}
 			document.EventType = value.String()

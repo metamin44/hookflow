@@ -217,26 +217,89 @@ func containsControl(value string) bool {
 	return false
 }
 
-// supportedCustomHeaders is the complete set of user-configurable endpoint
-// header names. Application-managed content, transport, signature, routing and
-// diagnostic headers are deliberately absent.
-var supportedCustomHeaders = map[string]struct{}{
-	"x-tenant":            {},
-	"x-tenant-id":         {},
-	"x-trace-id":          {},
-	"x-event-version":     {},
-	"x-token-count":       {},
-	"x-tokenizer-version": {},
+// reservedExactHeaders and reservedHeaderPrefixes enumerate transport,
+// hop-by-hop, framing, host, proxy, forwarding, and HookFlow-managed headers
+// that tenants must never configure on an endpoint.
+var reservedExactHeaders = map[string]struct{}{
+	"host":                      {},
+	"content-length":            {},
+	"content-type":              {},
+	"content-encoding":          {},
+	"content-transfer-encoding": {},
+	"transfer-encoding":         {},
+	"connection":                {},
+	"keep-alive":                {},
+	"te":                        {},
+	"trailer":                   {},
+	"upgrade":                   {},
+	"proxy-connection":          {},
+	"proxy-authenticate":        {},
+	"proxy-authorization":       {},
+	"forwarded":                 {},
+	"via":                       {},
+	"user-agent":                {},
+	"date":                      {},
+	"expect":                    {},
+	"from":                      {},
+	"max-forwards":              {},
+	"range":                     {},
+	"referer":                   {},
+	"origin":                    {},
+	"x-real-ip":                 {},
+	"x-client-ip":               {},
+	"x-cluster-client-ip":       {},
+	"x-original-forwarded-for":  {},
+	"x-original-host":           {},
+	"x-original-url":            {},
+	"x-rewrite-url":             {},
+	"x-http-method-override":    {},
+	"x-method-override":         {},
 }
 
-// SupportedCustomHeader reports whether name is explicitly supported for new
-// endpoint writes. Lookup is case-insensitive but separators are not rewritten.
+var reservedHeaderPrefixes = []string{
+	"x-forwarded-",
+	"x-hookflow-",
+	"x-webhook-",
+	"hookflow-",
+	"webhook-",
+	"proxy-",
+	"sec-",
+	"cf-",
+	"cdn-",
+	"true-client-",
+}
+
+// ReservedCustomHeader reports whether the lowercase header name is reserved
+// for transport, framing, proxy, forwarding, or HookFlow protocol use.
+func ReservedCustomHeader(name string) bool {
+	lower := strings.ToLower(name)
+	if _, ok := reservedExactHeaders[lower]; ok {
+		return true
+	}
+	for _, prefix := range reservedHeaderPrefixes {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// SupportedCustomHeader reports whether name satisfies the approved custom
+// endpoint header policy (OD-16D-2): syntactically valid RFC 7230 token name
+// beginning with "X-" (case-insensitive), not credential-bearing, and not a
+// reserved transport, proxy, forwarding, or HookFlow-managed header.
 func SupportedCustomHeader(name string) bool {
 	if !validHeaderName(name) {
 		return false
 	}
-	_, ok := supportedCustomHeaders[strings.ToLower(name)]
-	return ok
+	lower := strings.ToLower(name)
+	if !strings.HasPrefix(lower, "x-") || len(lower) <= len("x-") {
+		return false
+	}
+	if ReservedCustomHeader(lower) || CredentialBearingHeader(lower) {
+		return false
+	}
+	return true
 }
 
 // CredentialBearingHeader is the defense-in-depth classifier shared by write

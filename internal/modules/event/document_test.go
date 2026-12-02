@@ -95,6 +95,7 @@ func TestParseRejections(t *testing.T) {
 		{"event type uppercase", `{"event_type":"User.Created","payload":{}}`, CodeInvalidEventType, "event_type"},
 		{"event type empty", `{"event_type":"","payload":{}}`, CodeInvalidEventType, "event_type"},
 		{"event type too long", `{"event_type":"` + strings.Repeat("a", 161) + `","payload":{}}`, CodeInvalidEventType, "event_type"},
+		{"event type reserved endpoint test", `{"event_type":"hookflow.endpoint.test","payload":{}}`, CodeInvalidEventType, "event_type"},
 		{"event type wildcard", `{"event_type":"user.*","payload":{}}`, CodeInvalidEventType, "event_type"},
 		{"missing payload", `{"event_type":"a"}`, CodeInvalidDocument, "payload"},
 		{"null payload", `{"event_type":"a","payload":null}`, CodeInvalidDocument, "payload"},

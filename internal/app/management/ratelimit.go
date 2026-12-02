@@ -70,6 +70,50 @@ func (l *RateLimiter) AllowPreAuth(r *http.Request) (allowed bool, retryAfterSec
 	return true, 0
 }
 
+const (
+	endpointTestPerMinute    = 10.0
+	endpointTestRPS          = endpointTestPerMinute / 60.0
+	endpointTestBurst        = 5.0
+	defaultMaxEndpointTestID = 10000
+)
+
+// EndpointTestRateLimiter enforces the dedicated OD-16D-1 per-organization
+// endpoint test/ping limit (10 requests/minute, burst 5).
+type EndpointTestRateLimiter struct {
+	metrics *observability.Metrics
+	now     func() time.Time
+	buckets *boundedBuckets
+}
+
+// NewEndpointTestRateLimiter builds a bounded per-replica limiter set to
+// 10 requests/minute with burst 5.
+func NewEndpointTestRateLimiter(metrics *observability.Metrics) *EndpointTestRateLimiter {
+	return &EndpointTestRateLimiter{
+		metrics: metrics,
+		now:     time.Now,
+		buckets: newBoundedBuckets(endpointTestRPS, endpointTestBurst, defaultMaxEndpointTestID),
+	}
+}
+
+// Allow checks and consumes one token from the organization's endpoint-test bucket.
+func (l *EndpointTestRateLimiter) Allow(organizationID string) (bool, int) {
+	if l == nil || organizationID == "" {
+		return true, 0
+	}
+	ok, retry := l.buckets.allow(organizationID, l.now())
+	if !ok && l.metrics != nil {
+		l.metrics.Add("hookflow_api_rate_limited_org_total", 1)
+	}
+	return ok, retry
+}
+
+// SetClock overrides the clock used for token refill (intended for tests).
+func (l *EndpointTestRateLimiter) SetClock(now func() time.Time) {
+	if l != nil && now != nil {
+		l.now = now
+	}
+}
+
 // AllowOrganization checks post-authentication per-organization budgets.
 func (l *RateLimiter) AllowOrganization(organizationID string, isIngest bool) (allowed bool, retryAfterSec int) {
 	if l == nil || !l.cfg.Enabled || organizationID == "" {

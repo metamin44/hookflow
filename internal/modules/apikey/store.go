@@ -213,6 +213,82 @@ func Revoke(ctx context.Context, q Querier, organizationID, keyID string) (Metad
 	return record, true, nil
 }
 
+// GetMetadata loads one API key's safe metadata within organizationID.
+func GetMetadata(ctx context.Context, q Querier, organizationID, keyID string) (Metadata, error) {
+	return get(ctx, q, organizationID, keyID)
+}
+
+// CountActive returns the number of non-revoked, unexpired API keys belonging
+// to organizationID. Callers enforcing MaxActivePerOrganization run this
+// inside the organization lock transaction.
+func CountActive(ctx context.Context, q Querier, organizationID string) (int, error) {
+	const query = `SELECT count(*)
+		FROM api_keys k
+		WHERE k.organization_id = $1::uuid
+		  AND k.revoked_at IS NULL
+		  AND (k.expires_at IS NULL OR k.expires_at > clock_timestamp())`
+	var count int
+	if err := q.QueryRow(ctx, query, organizationID).Scan(&count); err != nil {
+		return 0, fmt.Errorf("count active api keys: %w", err)
+	}
+	return count, nil
+}
+
+// ListPage returns one keyset-paginated slice of API key metadata ordered
+// newest-first by (created_at DESC, id DESC). statusFilter may be "", "all",
+// "active", or "revoked".
+func ListPage(ctx context.Context, q Querier, organizationID, statusFilter string, afterTime *time.Time, afterID string, pageSize int) ([]Metadata, bool, error) {
+	if pageSize <= 0 {
+		return nil, false, errors.New("list api keys: pageSize must be positive")
+	}
+	query := `SELECT ` + metadataColumns + `
+		FROM api_keys k
+		WHERE k.organization_id = $1::uuid`
+	args := []any{organizationID}
+	switch statusFilter {
+	case "active":
+		query += ` AND k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > now())`
+	case "revoked":
+		query += ` AND k.revoked_at IS NOT NULL`
+	case "", "all":
+	default:
+		return nil, false, fmt.Errorf("list api keys: unsupported status filter %q", statusFilter)
+	}
+	if afterTime != nil {
+		query += fmt.Sprintf(` AND (k.created_at, k.id) < ($%d::timestamptz, $%d::uuid)`, len(args)+1, len(args)+2)
+		args = append(args, afterTime.UTC(), afterID)
+	}
+	query += fmt.Sprintf(` ORDER BY k.created_at DESC, k.id DESC LIMIT $%d`, len(args)+1)
+	args = append(args, pageSize+1)
+
+	rows, err := q.Query(ctx, query, args...)
+	if err != nil {
+		return nil, false, fmt.Errorf("list api keys page: %w", err)
+	}
+	defer rows.Close()
+
+	records := make([]Metadata, 0, pageSize+1)
+	for rows.Next() {
+		var record Metadata
+		if err := rows.Scan(
+			&record.ID, &record.OrganizationID, &record.Name, &record.KeyPrefix,
+			&record.HashAlgorithm, &record.Scopes,
+			&record.LastUsedAt, &record.ExpiresAt, &record.RevokedAt, &record.CreatedAt,
+		); err != nil {
+			return nil, false, fmt.Errorf("scan api key: %w", err)
+		}
+		records = append(records, record)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, fmt.Errorf("list api keys page: %w", err)
+	}
+	hasMore := len(records) > pageSize
+	if hasMore {
+		records = records[:pageSize]
+	}
+	return records, hasMore, nil
+}
+
 func get(ctx context.Context, q Querier, organizationID, keyID string) (Metadata, error) {
 	const query = `SELECT ` + metadataColumns + `
 		FROM api_keys k

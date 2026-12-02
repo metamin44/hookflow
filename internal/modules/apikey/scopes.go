@@ -29,6 +29,11 @@ const (
 	// list. It is independent: no other scope implies it and it implies no other
 	// scope.
 	ScopeAuditRead = "audit:read"
+	// ScopeAPIKeysRead grants read-only metadata access to organization API keys.
+	ScopeAPIKeysRead = "api_keys:read" //nolint:gosec // G101: scope identifier constant, not a credential.
+	// ScopeAPIKeysWrite grants creating and revoking organization API keys
+	// (within the caller's effective scope ceiling) and implies api_keys:read.
+	ScopeAPIKeysWrite = "api_keys:write"
 )
 
 // Set is a parsed scope grant. On persisted rows, an empty slice represents
@@ -45,6 +50,8 @@ type Set struct {
 	deliveriesRetry bool
 	operationsRead  bool
 	auditRead       bool
+	apiKeysRead     bool
+	apiKeysWrite    bool
 }
 
 // Parse interprets persisted scope values for authentication. An empty slice
@@ -109,6 +116,10 @@ func applyScope(set *Set, scope string) bool {
 		set.operationsRead = true
 	case ScopeAuditRead:
 		set.auditRead = true
+	case ScopeAPIKeysRead:
+		set.apiKeysRead = true
+	case ScopeAPIKeysWrite:
+		set.apiKeysWrite = true
 	default:
 		return false
 	}
@@ -149,9 +160,41 @@ func (s Set) AllowsOperationsRead() bool { return s.operationsRead }
 // other scope implies it and it implies no other scope.
 func (s Set) AllowsAuditRead() bool { return s.auditRead }
 
+// AllowsAPIKeysRead reports the effective api_keys:read capability.
+func (s Set) AllowsAPIKeysRead() bool { return s.apiKeysRead || s.apiKeysWrite }
+
+// AllowsAPIKeysWrite reports the api_keys:write capability.
+func (s Set) AllowsAPIKeysWrite() bool { return s.apiKeysWrite }
+
+var effectiveCapabilityChecks = []func(Set) bool{
+	Set.AllowsEventsWrite,
+	Set.AllowsEndpointRead,
+	Set.AllowsEndpointWrite,
+	Set.AllowsSecretRotate,
+	Set.AllowsBillingRead,
+	Set.AllowsBillingWrite,
+	Set.AllowsDeliveriesRead,
+	Set.AllowsDeliveriesRetry,
+	Set.AllowsOperationsRead,
+	Set.AllowsAuditRead,
+	Set.AllowsAPIKeysRead,
+	Set.AllowsAPIKeysWrite,
+}
+
+// IsSubsetOf reports whether every effective capability in s is also granted
+// by superset. Used to enforce strict scope attenuation on HTTP key creation.
+func (s Set) IsSubsetOf(superset Set) bool {
+	for _, check := range effectiveCapabilityChecks {
+		if check(s) && !check(superset) {
+			return false
+		}
+	}
+	return true
+}
+
 // CanonicalStrings renders the granted scopes in the approved storage form.
 func (s Set) CanonicalStrings() []string {
-	granted := make([]string, 0, 10)
+	granted := make([]string, 0, 12)
 	if s.eventsWrite {
 		granted = append(granted, ScopeEventsWrite)
 	}
@@ -181,6 +224,12 @@ func (s Set) CanonicalStrings() []string {
 	}
 	if s.auditRead {
 		granted = append(granted, ScopeAuditRead)
+	}
+	if s.apiKeysRead || s.apiKeysWrite {
+		granted = append(granted, ScopeAPIKeysRead)
+	}
+	if s.apiKeysWrite {
+		granted = append(granted, ScopeAPIKeysWrite)
 	}
 	slices.Sort(granted)
 	return granted

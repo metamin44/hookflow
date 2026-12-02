@@ -24,17 +24,45 @@ import (
 // MaxNameLength mirrors chk_api_keys_name_len.
 const MaxNameLength = 80
 
+// MaxActivePerOrganization bounds live active API keys per tenant when
+// enforced by HTTP management creation (OD-16D-4).
+const MaxActivePerOrganization = 50
+
 // Operator-facing errors. They are static and never carry key material.
 var (
-	ErrOrganizationNotFound  = errors.New("organization not found")
-	ErrOrganizationSuspended = errors.New("suspended organizations cannot create api keys")
-	ErrOrganizationArchived  = errors.New("archived organizations reject api key changes")
-	ErrKeyNotFound           = errors.New("api key not found")
-	ErrNameConflict          = errors.New("an active api key with this name already exists")
-	ErrPrefixCollision       = errors.New("api key prefix collision; retry the command")
-	ErrInvalidName           = errors.New("api key name must be 1 to 80 characters without control characters")
-	ErrInvalidScope          = apikey.ErrInvalidScope
+	ErrOrganizationNotFound    = errors.New("organization not found")
+	ErrOrganizationSuspended   = errors.New("suspended organizations cannot create api keys")
+	ErrOrganizationArchived    = errors.New("archived organizations reject api key changes")
+	ErrKeyNotFound             = errors.New("api key not found")
+	ErrNameConflict            = errors.New("an active api key with this name already exists")
+	ErrPrefixCollision         = errors.New("api key prefix collision; retry the command")
+	ErrInvalidName             = errors.New("api key name must be 1 to 80 characters without control characters")
+	ErrInvalidScope            = apikey.ErrInvalidScope
+	ErrMissingScopes           = errors.New("api key scopes are required")
+	ErrScopeEscalation         = errors.New("requested scopes exceed caller permissions")
+	ErrInvalidExpiry           = errors.New("api key expires_at must be in the future")
+	ErrActiveKeyCap            = errors.New("organization has reached the active api key limit")
+	ErrSelfRevocationForbidden = errors.New("an api key cannot revoke itself")
 )
+
+// AuditActor captures the audit provenance for CLI (`ActorService`) or HTTP
+// (`ActorAPIKey`) callers.
+type AuditActor struct {
+	ActorType string
+	ActorID   *string
+	IP        *string
+	UserAgent *string
+}
+
+// CreateOptions configures actor provenance and policy enforcement on API key
+// creation.
+type CreateOptions struct {
+	Actor                 AuditActor
+	CallerScopes          *apikey.Set
+	EnforceActiveCap      bool
+	RequireExplicitScopes bool
+	ValidateFutureExpiry  bool
+}
 
 // Database is the pool surface the operator service needs.
 type Database interface {
@@ -62,17 +90,18 @@ func NewService(pool Database, random io.Reader) (*Service, error) {
 }
 
 // Create mints one API key and returns the raw token exactly once together with
-// its operator-facing metadata. The verifier may pass through the persistence
-// and authentication paths, but it must never appear in an operator-facing
-// service result. Operator-facing methods return metadata-only values.
+// its operator-facing metadata. Preserves legacy CLI behavior (ActorService,
+// omitted scopes default to events:write).
 func (s *Service) Create(ctx context.Context, organizationID, name string, scopes []string, expiresAt *time.Time) (string, apikey.Metadata, error) {
-	if _, err := secrets.ParseUUID(organizationID); err != nil {
-		return "", apikey.Metadata{}, ErrOrganizationNotFound
-	}
-	if !validName(name) {
-		return "", apikey.Metadata{}, ErrInvalidName
-	}
-	parsedScopes, err := apikey.ParseStrict(scopes)
+	return s.CreateWithOptions(ctx, organizationID, name, scopes, expiresAt, CreateOptions{
+		Actor: AuditActor{ActorType: audit.ActorService},
+	})
+}
+
+// CreateWithOptions mints one API key enforcing caller policy options and
+// recording actor-attributed audit metadata.
+func (s *Service) CreateWithOptions(ctx context.Context, organizationID, name string, scopes []string, expiresAt *time.Time, opts CreateOptions) (string, apikey.Metadata, error) {
+	granted, err := validateCreateInputs(organizationID, name, scopes, expiresAt, opts)
 	if err != nil {
 		return "", apikey.Metadata{}, err
 	}
@@ -88,7 +117,6 @@ func (s *Service) Create(ctx context.Context, organizationID, name string, scope
 	if err != nil {
 		return "", apikey.Metadata{}, err
 	}
-	granted := parsedScopes.CanonicalStrings()
 	record := apikey.Record{
 		ID:             keyID,
 		OrganizationID: organizationID,
@@ -99,20 +127,43 @@ func (s *Service) Create(ctx context.Context, organizationID, name string, scope
 		Scopes:         granted,
 		ExpiresAt:      expiresAt,
 	}
+	actor := normalizeActor(opts.Actor)
+	createdAt, txErr := s.persistCreatedKey(ctx, organizationID, record, actor, opts)
+	if txErr != nil {
+		return "", apikey.Metadata{}, txErr
+	}
+	record.CreatedAt = createdAt
+	return token, record.Metadata(), nil
+}
+
+func validateCreateInputs(organizationID, name string, scopes []string, expiresAt *time.Time, opts CreateOptions) ([]string, error) {
+	if _, err := secrets.ParseUUID(organizationID); err != nil {
+		return nil, ErrOrganizationNotFound
+	}
+	if !validName(name) {
+		return nil, ErrInvalidName
+	}
+	if opts.RequireExplicitScopes && len(scopes) == 0 {
+		return nil, ErrMissingScopes
+	}
+	parsedScopes, err := apikey.ParseStrict(scopes)
+	if err != nil {
+		return nil, err
+	}
+	if opts.CallerScopes != nil && !parsedScopes.IsSubsetOf(*opts.CallerScopes) {
+		return nil, ErrScopeEscalation
+	}
+	if opts.ValidateFutureExpiry && expiresAt != nil && !expiresAt.After(time.Now().UTC()) {
+		return nil, ErrInvalidExpiry
+	}
+	return parsedScopes.CanonicalStrings(), nil
+}
+
+func (s *Service) persistCreatedKey(ctx context.Context, organizationID string, record apikey.Record, actor AuditActor, opts CreateOptions) (time.Time, error) {
 	var createdAt time.Time
 	txErr := s.inTx(ctx, func(tx pgx.Tx) error {
-		status, err := organization.Lock(ctx, tx, organizationID)
-		if err != nil {
-			if errors.Is(err, organization.ErrNotFound) {
-				return ErrOrganizationNotFound
-			}
+		if err := lockActiveOrgForKeyWrite(ctx, tx, organizationID, opts.ValidateFutureExpiry, record.ExpiresAt, opts.EnforceActiveCap); err != nil {
 			return err
-		}
-		if status == organization.StatusArchived {
-			return ErrOrganizationArchived
-		}
-		if status == organization.StatusSuspended {
-			return ErrOrganizationSuspended
 		}
 		insertedAt, err := apikey.Insert(ctx, tx, record)
 		if err != nil {
@@ -125,16 +176,66 @@ func (s *Service) Create(ctx context.Context, organizationID, name string, scope
 			return err
 		}
 		createdAt = insertedAt
-		return s.writeAudit(ctx, tx, organizationID, "apikey.created", &keyID, map[string]any{
-			"name":   name,
-			"scopes": granted,
+		keyID := record.ID
+		return s.writeAudit(ctx, tx, organizationID, actor, "apikey.created", &keyID, map[string]any{
+			"name":   record.Name,
+			"scopes": record.Scopes,
 		})
 	})
-	if txErr != nil {
-		return "", apikey.Metadata{}, txErr
+	return createdAt, txErr
+}
+
+func lockActiveOrgForKeyWrite(ctx context.Context, tx pgx.Tx, organizationID string, checkExpiry bool, expiresAt *time.Time, enforceCap bool) error {
+	status, err := organization.Lock(ctx, tx, organizationID)
+	if err != nil {
+		if errors.Is(err, organization.ErrNotFound) {
+			return ErrOrganizationNotFound
+		}
+		return err
 	}
-	record.CreatedAt = createdAt
-	return token, record.Metadata(), nil
+	if status == organization.StatusArchived {
+		return ErrOrganizationArchived
+	}
+	if status == organization.StatusSuspended {
+		return ErrOrganizationSuspended
+	}
+	if checkExpiry && expiresAt != nil {
+		var dbNow time.Time
+		if err := tx.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&dbNow); err != nil {
+			return fmt.Errorf("sample time for api key expiry: %w", err)
+		}
+		if !expiresAt.After(dbNow) {
+			return ErrInvalidExpiry
+		}
+	}
+	if enforceCap {
+		activeCount, err := apikey.CountActive(ctx, tx, organizationID)
+		if err != nil {
+			return err
+		}
+		if activeCount >= MaxActivePerOrganization {
+			return ErrActiveKeyCap
+		}
+	}
+	return nil
+}
+
+// Get returns metadata for one API key belonging to organizationID.
+func (s *Service) Get(ctx context.Context, organizationID, keyID string) (apikey.Metadata, error) {
+	if _, err := secrets.ParseUUID(organizationID); err != nil {
+		return apikey.Metadata{}, ErrOrganizationNotFound
+	}
+	if _, err := secrets.ParseUUID(keyID); err != nil {
+		return apikey.Metadata{}, ErrKeyNotFound
+	}
+	record, err := apikey.GetMetadata(ctx, s.pool, organizationID, keyID)
+	if errors.Is(err, apikey.ErrNotFound) {
+		return apikey.Metadata{}, ErrKeyNotFound
+	}
+	if err != nil {
+		return apikey.Metadata{}, err
+	}
+	return record, nil
 }
 
 // List returns the organization's keys newest first. Revoked keys stay visible.
@@ -151,14 +252,38 @@ func (s *Service) List(ctx context.Context, organizationID string) ([]apikey.Met
 	return apikey.List(ctx, s.pool, organizationID)
 }
 
+// ListPage returns one keyset-paginated slice of metadata newest-first.
+func (s *Service) ListPage(ctx context.Context, organizationID, statusFilter string, afterTime *time.Time, afterID string, pageSize int) ([]apikey.Metadata, bool, error) {
+	if _, err := secrets.ParseUUID(organizationID); err != nil {
+		return nil, false, ErrOrganizationNotFound
+	}
+	if _, err := organization.Read(ctx, s.pool, organizationID); err != nil {
+		if errors.Is(err, organization.ErrNotFound) {
+			return nil, false, ErrOrganizationNotFound
+		}
+		return nil, false, err
+	}
+	return apikey.ListPage(ctx, s.pool, organizationID, statusFilter, afterTime, afterID, pageSize)
+}
+
 // Revoke marks one key revoked. Repeating it is a no-op; suspended
 // organizations may revoke, archived organizations may not.
 func (s *Service) Revoke(ctx context.Context, organizationID, keyID string) (apikey.Metadata, bool, error) {
+	return s.RevokeWithActor(ctx, organizationID, keyID, AuditActor{ActorType: audit.ActorService})
+}
+
+// RevokeWithActor marks one key revoked and attributes the audit event to actor.
+// API keys are barred from revoking themselves.
+func (s *Service) RevokeWithActor(ctx context.Context, organizationID, keyID string, actor AuditActor) (apikey.Metadata, bool, error) {
 	if _, err := secrets.ParseUUID(organizationID); err != nil {
 		return apikey.Metadata{}, false, ErrOrganizationNotFound
 	}
 	if _, err := secrets.ParseUUID(keyID); err != nil {
 		return apikey.Metadata{}, false, ErrKeyNotFound
+	}
+	actor = normalizeActor(actor)
+	if actor.ActorType == audit.ActorAPIKey && actor.ActorID != nil && *actor.ActorID == keyID {
+		return apikey.Metadata{}, false, ErrSelfRevocationForbidden
 	}
 	var record apikey.Metadata
 	var changed bool
@@ -183,7 +308,7 @@ func (s *Service) Revoke(ctx context.Context, organizationID, keyID string) (api
 		if !changed {
 			return nil
 		}
-		return s.writeAudit(ctx, tx, organizationID, "apikey.revoked", &keyID, nil)
+		return s.writeAudit(ctx, tx, organizationID, actor, "apikey.revoked", &keyID, nil)
 	})
 	if txErr != nil {
 		return apikey.Metadata{}, false, txErr
@@ -206,7 +331,14 @@ func (s *Service) inTx(ctx context.Context, fn func(pgx.Tx) error) error {
 	return nil
 }
 
-func (s *Service) writeAudit(ctx context.Context, tx pgx.Tx, organizationID, action string, targetID *string, metadata map[string]any) error {
+func normalizeActor(actor AuditActor) AuditActor {
+	if actor.ActorType == "" {
+		actor.ActorType = audit.ActorService
+	}
+	return actor
+}
+
+func (s *Service) writeAudit(ctx context.Context, tx pgx.Tx, organizationID string, actor AuditActor, action string, targetID *string, metadata map[string]any) error {
 	auditID, err := s.newID()
 	if err != nil {
 		return err
@@ -214,10 +346,13 @@ func (s *Service) writeAudit(ctx context.Context, tx pgx.Tx, organizationID, act
 	return audit.Insert(ctx, tx, audit.Record{
 		ID:             auditID,
 		OrganizationID: organizationID,
-		ActorType:      audit.ActorService,
+		ActorType:      actor.ActorType,
+		ActorID:        actor.ActorID,
 		Action:         action,
 		TargetType:     audit.TargetAPIKey,
 		TargetID:       targetID,
+		IP:             actor.IP,
+		UserAgent:      actor.UserAgent,
 		Metadata:       metadata,
 	})
 }

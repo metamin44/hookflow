@@ -22,6 +22,7 @@ func TestParseScopeFlag(t *testing.T) {
 		{"omitted defaults via service", "", false, nil},
 		{"one", "events:write", true, []string{"events:write"}},
 		{"many", " events:write , endpoints:read ", true, []string{"endpoints:read", "events:write"}},
+		{"api key scopes", " api_keys:read , api_keys:write ", true, []string{"api_keys:read", "api_keys:write"}},
 	}
 	for _, tc := range valid {
 		t.Run(tc.name, func(t *testing.T) {
@@ -87,5 +88,8 @@ func TestRunRejectsMissingOrUnknownCommandBeforeConfiguration(t *testing.T) {
 		if !strings.Contains(stderr.String(), "usage: apikey") {
 			t.Fatalf("run(%v) did not print usage", args)
 		}
+	}
+	if !strings.Contains(usage, "api_keys:read") || !strings.Contains(usage, "api_keys:write") {
+		t.Fatalf("usage missing new api_keys scopes: %s", usage)
 	}
 }

@@ -265,6 +265,49 @@ func TestAuthenticatePersistedScopeFallback(t *testing.T) {
 	}
 }
 
+func TestAuthenticatorEvictKeyClearsLocalPositiveCache(t *testing.T) {
+	tokenA, recA := makeAuthRecord(t, "01920000-0000-7000-8000-0000000000a1", "0198c0de-0000-7000-8000-000000000020", "key-a", []string{apikey.ScopeEventsWrite})
+	tokenB, recB := makeAuthRecord(t, "01920000-0000-7000-8000-0000000000b2", "0198c0de-0000-7000-8000-000000000020", "key-b", []string{apikey.ScopeEventsWrite})
+
+	store := newSecKeyStore(recA, recB)
+	auth, err := NewAuthenticator(store, apikey.NewVerifier())
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth.SetLastUsedThrottle(0, 0)
+	if err := auth.EnablePositiveCache(30 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, err := auth.Authenticate(context.Background(), "Bearer "+tokenA); err != nil {
+		t.Fatalf("auth tokenA: %v", err)
+	}
+	if _, _, err := auth.Authenticate(context.Background(), "Bearer "+tokenB); err != nil {
+		t.Fatalf("auth tokenB: %v", err)
+	}
+
+	// Mark key A revoked in store; cached hit still works until EvictKey.
+	now := time.Now().UTC()
+	recA.RevokedAt = &now
+	auth.keys = newSecKeyStore(recA, recB)
+
+	// Confirm still cached before eviction.
+	if idA, _, err := auth.Authenticate(context.Background(), "Bearer "+tokenA); err != nil || idA.APIKeyID != recA.ID {
+		t.Fatalf("expected positive cache hit for keyA before EvictKey: id=%+v err=%v", idA, err)
+	}
+
+	// Evict key A locally; key B remains cached while key A falls through to DB and rejects.
+	auth.EvictKey(recA.OrganizationID, recA.ID)
+	if _, _, err := auth.Authenticate(context.Background(), "Bearer "+tokenA); err == nil {
+		t.Fatal("evicted keyA still authenticated")
+	} else {
+		assertUnauthorized(t, err, "invalid_api_key")
+	}
+	if idB, _, err := auth.Authenticate(context.Background(), "Bearer "+tokenB); err != nil || idB.APIKeyID != recB.ID {
+		t.Fatalf("unrelated cached keyB affected: id=%+v err=%v", idB, err)
+	}
+}
+
 func assertUnauthorized(t *testing.T, err error, code string) {
 	t.Helper()
 	var httpErr *HTTPError

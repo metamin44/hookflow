@@ -179,6 +179,7 @@ func TestCanonicalHeadersCredentialPolicy(t *testing.T) {
 
 	accepted := []string{
 		"X-Tenant", "X-Tenant-Id", "X-Trace-Id", "X-Event-Version", "X-Token-Count", "X-Tokenizer-Version",
+		"X-Custom", "X-Environment", "X-Routing-Key",
 	}
 	for _, name := range accepted {
 		t.Run(name, func(t *testing.T) {
@@ -192,7 +193,12 @@ func TestCanonicalHeadersCredentialPolicy(t *testing.T) {
 		})
 	}
 
-	for _, name := range []string{"X-Custom", "X-Test", "Accept", "Content-Type", "X-HookFlow-Delivery-Id"} {
+	for _, name := range []string{
+		"X-", "Accept", "Content-Type", "Content-Length", "Transfer-Encoding", "Connection", "Host",
+		"Proxy-Connection", "Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto",
+		"X-Real-IP", "X-HookFlow-Delivery-Id", "HookFlow-Idempotent-Replay", "Webhook-Id", "Webhook-Signature",
+		"X-Webhook-Signature",
+	} {
 		t.Run("unsupported "+name, func(t *testing.T) {
 			if _, field := CanonicalHeaders(map[string]string{name: secretValue}); field == nil {
 				t.Fatalf("CanonicalHeaders accepted unsupported name %q", name)
@@ -234,15 +240,18 @@ func TestCredentialBearingHeaderSegmentPolicy(t *testing.T) {
 
 func TestSafeHeadersFiltersHistoricalValuesDeterministically(t *testing.T) {
 	headers := map[string]string{
-		"X-Tenant":      "acme",
-		"X.Api.Key":     "legacy-secret",
-		"X-Custom":      "unsupported",
-		"X-Token-Count": "3",
-		"X-Trace-Id":    "trace",
-		"X-TENANT":      "ambiguous",
+		"X-Tenant":         "acme",
+		"X.Api.Key":        "legacy-secret",
+		"Content-Type":     "text/plain",
+		"X-Forwarded-For":  "10.0.0.1",
+		"X-HookFlow-Extra": "reserved",
+		"X-Custom":         "custom-ok",
+		"X-Token-Count":    "3",
+		"X-Trace-Id":       "trace",
+		"X-TENANT":         "ambiguous",
 	}
 	got := SafeHeaders(headers)
-	want := map[string]string{"x-token-count": "3", "x-trace-id": "trace"}
+	want := map[string]string{"x-custom": "custom-ok", "x-token-count": "3", "x-trace-id": "trace"}
 	if len(got) != len(want) {
 		t.Fatalf("SafeHeaders() = %v, want %v", got, want)
 	}
@@ -266,7 +275,7 @@ func TestPersistenceBoundaryRejectsUnsupportedHeaders(t *testing.T) {
 			return err
 		}},
 		{name: "update", run: func() error {
-			_, err := Update(context.Background(), nil, Record{HTTPHeaders: map[string]string{"X-Custom": "secret"}})
+			_, err := Update(context.Background(), nil, Record{HTTPHeaders: map[string]string{"X-Forwarded-For": "10.0.0.1"}})
 			return err
 		}},
 	} {

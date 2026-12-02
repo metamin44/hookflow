@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // Stable claim outcomes.
@@ -30,6 +32,8 @@ type ClaimInput struct {
 	OrganizationID string
 	Key            string
 	Hash           []byte
+	// TTL optionally overrides the default 72-hour idempotency lifetime.
+	TTL time.Duration
 }
 
 // Resolution reports one of the three approved outcomes: a fresh claim owned by
@@ -67,24 +71,51 @@ UPDATE idempotency_records
  WHERE id = $1::uuid
 RETURNING 1`
 
+const claimWithTTLSQL = `
+INSERT INTO idempotency_records
+    (id, organization_id, idempotency_key, request_hash, hash_algorithm,
+     event_id, created_at, expires_at)
+VALUES ($1::uuid, $2::uuid, $3, $4, 'sha256', NULL, now(), now() + make_interval(secs => $5::double precision))
+ON CONFLICT (organization_id, idempotency_key) DO NOTHING
+RETURNING id::text`
+
+const takeoverWithTTLSQL = `
+UPDATE idempotency_records
+   SET request_hash = $2,
+       event_id = NULL,
+       created_at = now(),
+       expires_at = now() + make_interval(secs => $3::double precision)
+ WHERE id = $1::uuid
+RETURNING 1`
+
 // maxClaimAttempts is the approved single bounded retry for a claim row the
 // sweeper deleted between the failed INSERT and the locked lookup.
 const maxClaimAttempts = 2
 
 // Claim claims or resolves the idempotency record inside the caller's
 // transaction. Expired records are reused in place: the same row id is kept,
-// the hash is replaced, event_id is cleared and the 72-hour window restarts
-// from database time.
+// the hash is replaced, event_id is cleared and the lifetime restarts from
+// database time (defaulting to 72 hours when input.TTL <= 0).
 func Claim(ctx context.Context, q Querier, input ClaimInput) (Resolution, error) {
 	if len(input.Hash) != sha256Size {
 		return Resolution{}, errors.New("idempotency request hash must be 32 bytes")
 	}
 
+	customTTL := input.TTL > 0
+	ttlSecs := input.TTL.Seconds()
+
 	for attempt := 0; attempt < maxClaimAttempts; attempt++ {
 		var recordID string
-		err := q.QueryRow(ctx, claimSQL,
-			input.RecordID, input.OrganizationID, input.Key, input.Hash,
-		).Scan(&recordID)
+		var err error
+		if customTTL {
+			err = q.QueryRow(ctx, claimWithTTLSQL,
+				input.RecordID, input.OrganizationID, input.Key, input.Hash, ttlSecs,
+			).Scan(&recordID)
+		} else {
+			err = q.QueryRow(ctx, claimSQL,
+				input.RecordID, input.OrganizationID, input.Key, input.Hash,
+			).Scan(&recordID)
+		}
 		switch {
 		case err == nil:
 			return Resolution{RecordID: recordID, Owner: true}, nil
@@ -120,7 +151,12 @@ func Claim(ctx context.Context, q Querier, input ClaimInput) (Resolution, error)
 		}
 
 		var marker int
-		if err := q.QueryRow(ctx, takeoverSQL, existingID, input.Hash).Scan(&marker); err != nil {
+		if customTTL {
+			err = q.QueryRow(ctx, takeoverWithTTLSQL, existingID, input.Hash, ttlSecs).Scan(&marker)
+		} else {
+			err = q.QueryRow(ctx, takeoverSQL, existingID, input.Hash).Scan(&marker)
+		}
+		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return Resolution{}, ErrClaimLost
 			}
@@ -143,4 +179,22 @@ UPDATE idempotency_records
 // Event insert; the deferred trg_idem_linked fails the commit otherwise.
 func AppendLink(batch *pgx.Batch, recordID, eventID string) {
 	batch.Queue(linkSQL, recordID, eventID)
+}
+
+// Execer is the minimal Exec surface satisfied by pgx.Tx and *pgxpool.Pool.
+type Execer interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
+// Link immediately binds the claimed idempotency record to eventID inside the
+// caller's transaction.
+func Link(ctx context.Context, exec Execer, recordID, eventID string) error {
+	tag, err := exec.Exec(ctx, linkSQL, recordID, eventID)
+	if err != nil {
+		return fmt.Errorf("link idempotency record: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return fmt.Errorf("idempotency link updated %d rows, want 1", tag.RowsAffected())
+	}
+	return nil
 }

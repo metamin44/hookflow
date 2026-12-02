@@ -5,10 +5,10 @@ Official zero-dependency Go SDK for the [HookFlow](../../README.md) transactiona
 ## Features
 
 - **Pure Go standard library:** Zero third-party runtime dependencies (`go.mod` has no external `require` entries).
-- **Complete API coverage:** Covers all HookFlow `/v1/` routes (event ingestion, delivery history, manual delivery retry, endpoint management, endpoint subscriptions, organization subscriptions, operational observability, and organization audit logs under `audit:read`) plus unauthenticated `/health/live` and `/health/ready` probes.
+- **Complete API coverage:** Covers all HookFlow `/v1/` routes (event ingestion, delivery history, manual & bulk delivery retry, endpoint management & test/ping, endpoint subscriptions, organization API key management, organization subscriptions, operational observability, and organization audit logs under `audit:read`) plus unauthenticated `/health/live` and `/health/ready` probes.
 - **Keyset pagination & Go 1.23+ iterators:**
   - `ListDeliveriesOptions.EventID` filtering alongside `EndpointID`, `State`, and time windows (`[From, To)`).
-  - Paginated `List*Page` / `List*` methods and `iter.Seq2` iterators (`EventsIter`, `DeliveriesIter`, `DeliveryAttemptsIter`, `EndpointsIter`, `EndpointSubscriptionsIter`, `OrganizationSubscriptionsIter`, `AuditLogsIter`) with fail-closed `ErrPaginationStalled` and context cancellation guards.
+  - Paginated `List*Page` / `List*` methods and `iter.Seq2` iterators (`EventsIter`, `DeliveriesIter`, `DeliveryAttemptsIter`, `EndpointsIter`, `EndpointSubscriptionsIter`, `OrganizationSubscriptionsIter`, `AuditLogsIter`, `IterAPIKeys`) with fail-closed `ErrPaginationStalled` and context cancellation guards.
 - **Explicit safety invariants:**
   - Caller-owned `Idempotency-Key` values are never silently generated or replaced.
   - Client-side fail-closed validation rejects nil `*Client` receivers, negative `PageSize`/`Limit` values, traversal/blank path IDs (`"."`, `".."`), and control characters in `User-Agent` (max 512 bytes) or `If-Match`.

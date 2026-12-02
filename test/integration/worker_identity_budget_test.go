@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/metamin44/hookflow/internal/platform/kek"
-	"github.com/metamin44/hookflow/internal/platform/messaging"
 	"github.com/metamin44/hookflow/internal/platform/secrets"
 	"github.com/metamin44/hookflow/internal/platform/signing"
 )
@@ -91,13 +90,13 @@ func TestWorkerEndpointIdentityBindingIntegration(t *testing.T) {
 				if tc.wantMetric != "" && f.metricValue(t, tc.wantMetric) < 1 {
 					return &metricCountError{name: tc.wantMetric, got: f.metricValue(t, tc.wantMetric)}
 				}
-				info := f.queueInfo(t, messaging.DispatchQueue)
-				if info.MessagesReady != 0 || info.MessagesUnacknowledged != 0 {
-					return &queueStateError{info: info}
+				if got := f.metricValue(t, "hookflow_worker_acked_total"); got < 1 {
+					return &metricCountError{name: "hookflow_worker_acked_total", got: got}
 				}
 				return nil
 			})
 			run.stop(t)
+			requireDispatchQueueEmpty(t, f)
 
 			if got := transport.count(); got != int64(tc.wantHTTP) {
 				t.Fatalf("HTTP requests = %d, want %d", got, tc.wantHTTP)

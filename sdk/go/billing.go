@@ -111,6 +111,9 @@ func (c *Client) PutOrganizationSubscription(ctx context.Context, organizationID
 	if err != nil {
 		return nil, err
 	}
+	if err := validateIfMatch(ifMatch); err != nil {
+		return nil, err
+	}
 	body, err := json.Marshal(req)
 	if err != nil {
 		return nil, fmt.Errorf("hookflow: marshal organization subscription request: %w", err)
@@ -178,7 +181,10 @@ func (c *Client) ListOrganizationSubscriptionsPage(ctx context.Context, organiza
 	}
 	var query url.Values
 	if opts != nil {
-		query = buildPaginationQuery(opts.Cursor, opts.PageSize)
+		query, err = buildPaginationQuery(opts.Cursor, opts.PageSize)
+		if err != nil {
+			return nil, err
+		}
 	}
 	meta, err := c.do(ctx, requestSpec{
 		method:        http.MethodGet,
@@ -199,26 +205,16 @@ func (c *Client) ListOrganizationSubscriptionsPage(ctx context.Context, organiza
 // OrganizationSubscriptionsIter iterates newest-first through all subscription
 // periods for organizationID.
 func (c *Client) OrganizationSubscriptionsIter(ctx context.Context, organizationID string, opts *ListOrganizationSubscriptionsOptions) iter.Seq2[OrganizationSubscription, error] {
-	return func(yield func(OrganizationSubscription, error) bool) {
-		var pageOpts ListOrganizationSubscriptionsOptions
-		if opts != nil {
-			pageOpts = *opts
-		}
-		for {
-			page, err := c.ListOrganizationSubscriptionsPage(ctx, organizationID, &pageOpts)
-			if err != nil {
-				yield(OrganizationSubscription{}, err)
-				return
-			}
-			for _, item := range page.Subscriptions {
-				if !yield(item, nil) {
-					return
-				}
-			}
-			if page.NextCursor == "" {
-				return
-			}
-			pageOpts.Cursor = page.NextCursor
-		}
+	var pageOpts ListOrganizationSubscriptionsOptions
+	if opts != nil {
+		pageOpts = *opts
 	}
+	return paginate(ctx, pageOpts.Cursor, func(cursor string) ([]OrganizationSubscription, string, error) {
+		pageOpts.Cursor = cursor
+		page, err := c.ListOrganizationSubscriptionsPage(ctx, organizationID, &pageOpts)
+		if err != nil {
+			return nil, "", err
+		}
+		return page.Subscriptions, page.NextCursor, nil
+	})
 }

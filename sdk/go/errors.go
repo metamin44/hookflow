@@ -17,6 +17,7 @@ var (
 	ErrInvalidRequest        = errors.New("hookflow: request is invalid")
 	ErrResponseTooLarge      = errors.New("hookflow: response body exceeds configured size limit")
 	ErrRedirectBlocked       = errors.New("hookflow: HTTP redirects are blocked by default")
+	ErrPaginationStalled     = errors.New("hookflow: pagination stalled without advancing cursor")
 )
 
 // APIError represents an HTTP error returned by HookFlow (RFC 9457 Problem
@@ -53,6 +54,16 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("hookflow: HTTP %d %s", e.StatusCode, code)
 }
 
+// IsBadRequest reports whether e represents an HTTP 400 APIError.
+func (e *APIError) IsBadRequest() bool {
+	return e != nil && e.StatusCode == http.StatusBadRequest
+}
+
+// IsTooManyRequests reports whether e represents an HTTP 429 APIError.
+func (e *APIError) IsTooManyRequests() bool {
+	return e != nil && e.StatusCode == http.StatusTooManyRequests
+}
+
 // AsAPIError extracts an *APIError from err if present.
 func AsAPIError(err error) (*APIError, bool) {
 	var apiErr *APIError
@@ -67,6 +78,12 @@ func AsAPIError(err error) (*APIError, bool) {
 func HasErrorCode(err error, code string) bool {
 	apiErr, ok := AsAPIError(err)
 	return ok && apiErr.Code == code
+}
+
+// IsBadRequest reports whether err is an HTTP 400 APIError.
+func IsBadRequest(err error) bool {
+	apiErr, ok := AsAPIError(err)
+	return ok && apiErr.IsBadRequest()
 }
 
 // IsUnauthorized reports whether err is an HTTP 401 APIError.
@@ -103,4 +120,10 @@ func IsPreconditionFailed(err error) bool {
 func IsPreconditionRequired(err error) bool {
 	apiErr, ok := AsAPIError(err)
 	return ok && apiErr.StatusCode == http.StatusPreconditionRequired
+}
+
+// IsTooManyRequests reports whether err is an HTTP 429 APIError.
+func IsTooManyRequests(err error) bool {
+	apiErr, ok := AsAPIError(err)
+	return ok && apiErr.IsTooManyRequests()
 }

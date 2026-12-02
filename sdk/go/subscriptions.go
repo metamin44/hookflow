@@ -64,7 +64,10 @@ func (c *Client) ListEndpointSubscriptionsPage(ctx context.Context, organization
 	}
 	var query url.Values
 	if opts != nil {
-		query = buildPaginationQuery(opts.Cursor, opts.PageSize)
+		query, err = buildPaginationQuery(opts.Cursor, opts.PageSize)
+		if err != nil {
+			return nil, err
+		}
 	}
 	meta, err := c.do(ctx, requestSpec{
 		method:        http.MethodGet,
@@ -84,28 +87,18 @@ func (c *Client) ListEndpointSubscriptionsPage(ctx context.Context, organization
 
 // EndpointSubscriptionsIter iterates through all routing rules for endpointID.
 func (c *Client) EndpointSubscriptionsIter(ctx context.Context, organizationID, endpointID string, opts *ListEndpointSubscriptionsOptions) iter.Seq2[EndpointSubscription, error] {
-	return func(yield func(EndpointSubscription, error) bool) {
-		var pageOpts ListEndpointSubscriptionsOptions
-		if opts != nil {
-			pageOpts = *opts
-		}
-		for {
-			page, err := c.ListEndpointSubscriptionsPage(ctx, organizationID, endpointID, &pageOpts)
-			if err != nil {
-				yield(EndpointSubscription{}, err)
-				return
-			}
-			for _, item := range page.Subscriptions {
-				if !yield(item, nil) {
-					return
-				}
-			}
-			if page.NextCursor == "" {
-				return
-			}
-			pageOpts.Cursor = page.NextCursor
-		}
+	var pageOpts ListEndpointSubscriptionsOptions
+	if opts != nil {
+		pageOpts = *opts
 	}
+	return paginate(ctx, pageOpts.Cursor, func(cursor string) ([]EndpointSubscription, string, error) {
+		pageOpts.Cursor = cursor
+		page, err := c.ListEndpointSubscriptionsPage(ctx, organizationID, endpointID, &pageOpts)
+		if err != nil {
+			return nil, "", err
+		}
+		return page.Subscriptions, page.NextCursor, nil
+	})
 }
 
 // CreateEndpointSubscription calls

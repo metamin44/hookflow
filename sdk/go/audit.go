@@ -6,7 +6,6 @@ import (
 	"iter"
 	"net/http"
 	"net/url"
-	"strconv"
 	"time"
 )
 
@@ -70,10 +69,14 @@ func (c *Client) ListAuditLogs(ctx context.Context, organizationID string, opts 
 	if err != nil {
 		return nil, err
 	}
+	query, err := buildAuditLogListQuery(opts)
+	if err != nil {
+		return nil, err
+	}
 	meta, err := c.do(ctx, requestSpec{
 		method:        http.MethodGet,
 		path:          "/v1/organizations/" + orgID + "/audit-logs",
-		query:         buildAuditLogListQuery(opts),
+		query:         query,
 		authenticated: true,
 	})
 	if err != nil {
@@ -88,34 +91,27 @@ func (c *Client) ListAuditLogs(ctx context.Context, organizationID string, opts 
 
 // AuditLogsIter iterates newest-first through all audit log pages matching opts.
 func (c *Client) AuditLogsIter(ctx context.Context, organizationID string, opts *ListAuditLogsOptions) iter.Seq2[AuditLog, error] {
-	return func(yield func(AuditLog, error) bool) {
-		var pageOpts ListAuditLogsOptions
-		if opts != nil {
-			pageOpts = *opts
-		}
-		for {
-			page, err := c.ListAuditLogs(ctx, organizationID, &pageOpts)
-			if err != nil {
-				yield(AuditLog{}, err)
-				return
-			}
-			for _, item := range page.AuditLogs {
-				if !yield(item, nil) {
-					return
-				}
-			}
-			if page.NextCursor == "" {
-				return
-			}
-			pageOpts.Cursor = page.NextCursor
-		}
+	var pageOpts ListAuditLogsOptions
+	if opts != nil {
+		pageOpts = *opts
 	}
+	return paginate(ctx, pageOpts.Cursor, func(cursor string) ([]AuditLog, string, error) {
+		pageOpts.Cursor = cursor
+		page, err := c.ListAuditLogs(ctx, organizationID, &pageOpts)
+		if err != nil {
+			return nil, "", err
+		}
+		return page.AuditLogs, page.NextCursor, nil
+	})
 }
 
-func buildAuditLogListQuery(opts *ListAuditLogsOptions) url.Values {
-	query := url.Values{}
+func buildAuditLogListQuery(opts *ListAuditLogsOptions) (url.Values, error) {
 	if opts == nil {
-		return query
+		return url.Values{}, nil
+	}
+	query, err := buildPaginationQuery(opts.Cursor, opts.PageSize)
+	if err != nil {
+		return nil, err
 	}
 	if opts.Action != "" {
 		query.Set("action", opts.Action)
@@ -138,11 +134,5 @@ func buildAuditLogListQuery(opts *ListAuditLogsOptions) url.Values {
 	if opts.OccurredTo != nil {
 		query.Set("occurred_to", opts.OccurredTo.UTC().Format(time.RFC3339Nano))
 	}
-	if opts.Cursor != "" {
-		query.Set("cursor", opts.Cursor)
-	}
-	if opts.PageSize > 0 {
-		query.Set("page_size", strconv.Itoa(opts.PageSize))
-	}
-	return query
+	return query, nil
 }

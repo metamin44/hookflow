@@ -8,7 +8,6 @@ import (
 	"iter"
 	"net/http"
 	"net/url"
-	"strconv"
 	"time"
 )
 
@@ -140,10 +139,14 @@ func (c *Client) IngestEvent(ctx context.Context, req IngestEventRequest) (*Inge
 
 // ListEvents calls GET /v1/events (requires scope deliveries:read).
 func (c *Client) ListEvents(ctx context.Context, opts *ListEventsOptions) (*EventList, error) {
+	query, err := buildEventListQuery(opts)
+	if err != nil {
+		return nil, err
+	}
 	meta, err := c.do(ctx, requestSpec{
 		method:        http.MethodGet,
 		path:          "/v1/events",
-		query:         buildEventListQuery(opts),
+		query:         query,
 		authenticated: true,
 	})
 	if err != nil {
@@ -156,10 +159,13 @@ func (c *Client) ListEvents(ctx context.Context, opts *ListEventsOptions) (*Even
 	return &out, nil
 }
 
-func buildEventListQuery(opts *ListEventsOptions) url.Values {
-	query := url.Values{}
+func buildEventListQuery(opts *ListEventsOptions) (url.Values, error) {
 	if opts == nil {
-		return query
+		return url.Values{}, nil
+	}
+	query, err := buildPaginationQuery(opts.Cursor, opts.PageSize)
+	if err != nil {
+		return nil, err
 	}
 	if opts.Type != "" {
 		query.Set("type", opts.Type)
@@ -173,41 +179,25 @@ func buildEventListQuery(opts *ListEventsOptions) url.Values {
 	if opts.ReceivedTo != nil {
 		query.Set("received_to", opts.ReceivedTo.UTC().Format(time.RFC3339Nano))
 	}
-	if opts.Cursor != "" {
-		query.Set("cursor", opts.Cursor)
-	}
-	if opts.PageSize > 0 {
-		query.Set("page_size", strconv.Itoa(opts.PageSize))
-	}
-	return query
+	return query, nil
 }
 
 // EventsIter returns an iterator over all event pages matching opts.
 // Continuation cursors are passed automatically with the same filter set and
 // bearer credential.
 func (c *Client) EventsIter(ctx context.Context, opts *ListEventsOptions) iter.Seq2[EventSummary, error] {
-	return func(yield func(EventSummary, error) bool) {
-		var pageOpts ListEventsOptions
-		if opts != nil {
-			pageOpts = *opts
-		}
-		for {
-			page, err := c.ListEvents(ctx, &pageOpts)
-			if err != nil {
-				yield(EventSummary{}, err)
-				return
-			}
-			for _, item := range page.Events {
-				if !yield(item, nil) {
-					return
-				}
-			}
-			if page.NextCursor == "" {
-				return
-			}
-			pageOpts.Cursor = page.NextCursor
-		}
+	var pageOpts ListEventsOptions
+	if opts != nil {
+		pageOpts = *opts
 	}
+	return paginate(ctx, pageOpts.Cursor, func(cursor string) ([]EventSummary, string, error) {
+		pageOpts.Cursor = cursor
+		page, err := c.ListEvents(ctx, &pageOpts)
+		if err != nil {
+			return nil, "", err
+		}
+		return page.Events, page.NextCursor, nil
+	})
 }
 
 // GetEvent calls GET /v1/events/{event_id} (requires scope deliveries:read).

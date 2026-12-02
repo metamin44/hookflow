@@ -2,7 +2,7 @@
 
 This module uses Go submodule semantic versioning tags with the `sdk/go/vX.Y.Z` prefix.
 
-## Unreleased (Planned `sdk/go/v0.2.0` — Not Yet Tagged)
+## `sdk/go/v0.2.0` — 2026-12-02
 
 ### Added
 - **Phase 16A management pagination & filtering:**

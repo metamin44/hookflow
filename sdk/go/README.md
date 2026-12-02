@@ -24,10 +24,10 @@ Official zero-dependency Go SDK for the [HookFlow](../../README.md) transactiona
 
 ## Installation & Versioning
 
-The Go SDK is versioned as a Go submodule under the `sdk/go/vX.Y.Z` tag convention (latest published release: `sdk/go/v0.1.1`; `sdk/go/v0.2.0` is prepared in [CHANGELOG.md](CHANGELOG.md) and not yet tagged/published):
+The Go SDK is versioned as a Go submodule under the `sdk/go/vX.Y.Z` tag convention (latest published tag: `sdk/go/v0.2.0`; see [CHANGELOG.md](CHANGELOG.md)):
 
 ```bash
-go get github.com/metamin44/hookflow/sdk/go@v0.1.1
+go get github.com/metamin44/hookflow/sdk/go@v0.2.0
 ```
 
 Import paths:
@@ -157,4 +157,4 @@ func newWebhookHandler() (http.HandlerFunc, error) {
 - **End-to-End Developer Quickstart:** [docs/guides/quickstart.md](../../docs/guides/quickstart.md)
 - **Webhook Signature Verification Guide:** [docs/guides/webhook-signature-verification.md](../../docs/guides/webhook-signature-verification.md)
 - **Runnable Go Webhook Receiver Example:** [examples/webhook-receiver/README.md](../../examples/webhook-receiver/README.md)
-- **Package Documentation:** [doc.go](doc.go), [webhook/doc.go](webhook/doc.go), and Go Reference at [pkg.go.dev/github.com/metamin44/hookflow/sdk/go@v0.1.1](https://pkg.go.dev/github.com/metamin44/hookflow/sdk/go@v0.1.1) / [pkg.go.dev/github.com/metamin44/hookflow/sdk/go@v0.1.1/webhook](https://pkg.go.dev/github.com/metamin44/hookflow/sdk/go@v0.1.1/webhook)
+- **Package Documentation:** [doc.go](doc.go), [webhook/doc.go](webhook/doc.go), and Go Reference at [pkg.go.dev/github.com/metamin44/hookflow/sdk/go@v0.2.0](https://pkg.go.dev/github.com/metamin44/hookflow/sdk/go@v0.2.0) / [pkg.go.dev/github.com/metamin44/hookflow/sdk/go@v0.2.0/webhook](https://pkg.go.dev/github.com/metamin44/hookflow/sdk/go@v0.2.0/webhook)

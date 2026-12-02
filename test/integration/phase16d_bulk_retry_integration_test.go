@@ -47,7 +47,9 @@ func TestBulkDeliveryRetryMixedOutcomesOrderingReplayAndConflictIntegration(t *t
 	f.seedRetryEvent(evExpired, "order.created", time.Now().UTC().Add(-time.Minute))
 
 	dEligible1 := f.seedRetrySource(evValid, epActive.ID, "failed", ptrTime(time.Now().UTC().Add(-time.Hour)), nil)
-	dSucceeded := f.seedRetrySource(evValid, epPaused.ID, "succeeded", ptrTime(time.Now().UTC().Add(-time.Hour)), nil)
+	evSucceeded := mustID(t)
+	f.seedRetryEvent(evSucceeded, "order.created", time.Now().UTC().Add(24*time.Hour))
+	dSucceeded := f.seedRetrySource(evSucceeded, epActive.ID, "succeeded", ptrTime(time.Now().UTC().Add(-time.Hour)), nil)
 	// Note: unique (event_id, endpoint_id, generation) -> use separate event for second active delivery
 	evValid2 := mustID(t)
 	f.seedRetryEvent(evValid2, "order.created", time.Now().UTC().Add(24*time.Hour))
@@ -266,7 +268,7 @@ func TestBulkRetryConcurrencyDeadlockFreeGenerationsAndRollbackIntegration(t *te
 
 	// Verify expired key takeover creates clean new generation.
 	if _, err := f.pool.Exec(context.Background(),
-		`UPDATE delivery_bulk_retry_requests SET expires_at = now() - interval '1 hour' WHERE organization_id = $1::uuid AND idempotency_key = 'conc-bulk-ab'`,
+		`UPDATE delivery_bulk_retry_requests SET created_at = now() - interval '73 hours', expires_at = now() - interval '1 hour' WHERE organization_id = $1::uuid AND idempotency_key = 'conc-bulk-ab'`,
 		f.orgID); err != nil {
 		t.Fatal(err)
 	}

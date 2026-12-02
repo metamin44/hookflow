@@ -289,6 +289,22 @@ func TestEndpointTestPingStatePolicyAndRateLimitIntegration(t *testing.T) {
 		http.StatusNotFound, "not_found", "")
 
 	// Concurrent burst against 10/min burst-5 limit -> exactly 5 accepted, remaining 429.
+	// Use a dedicated fresh active organization so earlier tests do not pre-consume a burst token.
+	burstOrg := mustID(t)
+	if _, err := f.pool.Exec(context.Background(),
+		`INSERT INTO organizations (id, name, status) VALUES ($1::uuid, $2, 'active')`,
+		burstOrg, "burst-"+burstOrg); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = f.pool.Exec(context.Background(), `DELETE FROM organizations WHERE id = $1::uuid`, burstOrg)
+	})
+	burstToken := f.createKeyFor(burstOrg, "burst-k", apikey.ScopeEndpointsWrite)
+	burstEpReply := f.do(http.MethodPost, "/v1/organizations/"+burstOrg+"/endpoints", burstToken,
+		`{"name":"ep-burst","url":"https://example.test/burst"}`)
+	wantStatus(t, burstEpReply, http.StatusCreated, "create burst endpoint")
+	burstEp := decodeMgmt[endpointDoc](t, burstEpReply)
+
 	var (
 		wg          sync.WaitGroup
 		accepted    atomic.Int32
@@ -298,7 +314,7 @@ func TestEndpointTestPingStatePolicyAndRateLimitIntegration(t *testing.T) {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			st := f.status(http.MethodPost, f.endpoint(ep.ID)+"/test", token, `{}`,
+			st := f.status(http.MethodPost, "/v1/organizations/"+burstOrg+"/endpoints/"+burstEp.ID+"/test", burstToken, `{}`,
 				"Idempotency-Key", "burst-key-"+string(rune('a'+idx)))
 			switch st {
 			case http.StatusAccepted:

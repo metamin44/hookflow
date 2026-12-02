@@ -460,3 +460,129 @@ func verifyIdemTriggerInSchema(t *testing.T, ctx context.Context, schemaPool *pg
 		t.Fatalf("cleanup non-public org: %v", err)
 	}
 }
+
+func TestMigration0017AuditLogIndexesRollbackAndNonPublicSchemaIntegration(t *testing.T) {
+	dbcfg := integrationConfig(t)
+	wantVersion := latestMigrationVersion(t)
+	if wantVersion < 17 {
+		t.Fatalf("expected at least 17 migrations, got %d", wantVersion)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	pool, err := NewPool(ctx, dbcfg)
+	if err != nil {
+		t.Fatalf("NewPool() error: %v", err)
+	}
+	t.Cleanup(pool.Close)
+
+	phase12AuditIndexes := []string{
+		"idx_audit_org_time",
+		"idx_audit_target",
+		"idx_audit_action",
+	}
+	phase16BAuditIndexes := []string{
+		"idx_audit_org_occurred_id",
+		"idx_audit_org_action_occurred",
+		"idx_audit_org_target_occurred",
+	}
+
+	assertSchemaIndexes(t, ctx, pool.Raw(), "public", phase12AuditIndexes, true)
+	assertSchemaIndexes(t, ctx, pool.Raw(), "public", phase16BAuditIndexes, true)
+
+	var suffix [6]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		t.Fatalf("generate schema suffix: %v", err)
+	}
+	schemaName := "hookflow_m0017_" + hex.EncodeToString(suffix[:])
+	quotedSchema := pgx.Identifier{schemaName}.Sanitize()
+
+	if _, err := pool.Raw().Exec(ctx, "CREATE SCHEMA "+quotedSchema); err != nil {
+		t.Fatalf("create isolated schema %s: %v", schemaName, err)
+	}
+	t.Cleanup(func() {
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cleanCancel()
+		if _, err := pool.Raw().Exec(cleanCtx, "DROP SCHEMA IF EXISTS "+quotedSchema+" CASCADE"); err != nil {
+			t.Errorf("drop isolated schema %s: %v", schemaName, err)
+		}
+	})
+
+	dir, err := ResolveMigrationsDir("")
+	if err != nil {
+		t.Fatalf("ResolveMigrationsDir() error: %v", err)
+	}
+	sourceURL, err := migrationSourceURL(dir)
+	if err != nil {
+		t.Fatalf("migrationSourceURL() error: %v", err)
+	}
+	src, err := new(filesource.File).Open(sourceURL)
+	if err != nil {
+		t.Fatalf("open migration source: %v", err)
+	}
+	connCfg, err := newConnConfig(dbcfg)
+	if err != nil {
+		_ = src.Close()
+		t.Fatalf("newConnConfig() error: %v", err)
+	}
+	connCfg.RuntimeParams["search_path"] = schemaName
+
+	sqlDB := stdlib.OpenDB(*connCfg)
+	if err := sqlDB.PingContext(ctx); err != nil {
+		_ = sqlDB.Close()
+		_ = src.Close()
+		t.Fatalf("ping schema db: %v", err)
+	}
+	driver, err := pgmigrate.WithInstance(sqlDB, &pgmigrate.Config{SchemaName: schemaName})
+	if err != nil {
+		_ = sqlDB.Close()
+		_ = src.Close()
+		t.Fatalf("WithInstance(%s) error: %v", schemaName, err)
+	}
+	m, err := migrate.NewWithInstance("file", src, "postgres", driver)
+	if err != nil {
+		_ = driver.Close()
+		_ = src.Close()
+		t.Fatalf("NewWithInstance(%s) error: %v", schemaName, err)
+	}
+	defer func() {
+		sErr, dErr := m.Close()
+		if closeErr := errors.Join(sErr, dErr); closeErr != nil {
+			t.Errorf("close schema migrator: %v", closeErr)
+		}
+	}()
+
+	// Migrate cleanly to version 17 and verify both Phase 12 and Phase 16B indexes exist.
+	if err := m.Migrate(17); err != nil {
+		t.Fatalf("schema %s Migrate(17) error: %v", schemaName, err)
+	}
+	ver, dirty, err := m.Version()
+	if err != nil || ver != 17 || dirty {
+		t.Fatalf("schema %s Version() after Migrate(17) = (%d, %t, %v), want (17, false, nil)", schemaName, ver, dirty, err)
+	}
+	assertSchemaIndexes(t, ctx, pool.Raw(), schemaName, phase12AuditIndexes, true)
+	assertSchemaIndexes(t, ctx, pool.Raw(), schemaName, phase16BAuditIndexes, true)
+
+	// Roll migration 0017 down: all 3 Phase 16B indexes must vanish while all 3 Phase 12 indexes remain.
+	if err := m.Migrate(16); err != nil {
+		t.Fatalf("schema %s Migrate(16) rollback error: %v", schemaName, err)
+	}
+	ver, dirty, err = m.Version()
+	if err != nil || ver != 16 || dirty {
+		t.Fatalf("schema %s Version() after Migrate(16) = (%d, %t, %v), want (16, false, nil)", schemaName, ver, dirty, err)
+	}
+	assertSchemaIndexes(t, ctx, pool.Raw(), schemaName, phase16BAuditIndexes, false)
+	assertSchemaIndexes(t, ctx, pool.Raw(), schemaName, phase12AuditIndexes, true)
+
+	// Migrate back up to 17 and verify version 17 (dirty=false) and all indexes present.
+	if err := m.Migrate(17); err != nil {
+		t.Fatalf("schema %s re-Migrate(17) error: %v", schemaName, err)
+	}
+	ver, dirty, err = m.Version()
+	if err != nil || ver != 17 || dirty {
+		t.Fatalf("schema %s Version() after re-Migrate(17) = (%d, %t, %v), want (17, false, nil)", schemaName, ver, dirty, err)
+	}
+	assertSchemaIndexes(t, ctx, pool.Raw(), schemaName, phase12AuditIndexes, true)
+	assertSchemaIndexes(t, ctx, pool.Raw(), schemaName, phase16BAuditIndexes, true)
+}

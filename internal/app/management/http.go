@@ -142,6 +142,7 @@ func (h *Handler) routes() {
 
 	h.mux.HandleFunc("GET "+operationsOverviewPath, h.getOperationalOverview)
 	h.mux.HandleFunc("GET "+operationsEndpointsPath, h.getOperationalEndpointHealth)
+	h.mux.HandleFunc("GET "+auditLogsPath, h.listAuditLogs)
 
 	h.mux.HandleFunc(endpointsPath, h.methodNotAllowed("GET, POST"))
 	h.mux.HandleFunc(endpointPath, h.methodNotAllowed("GET, PATCH, DELETE"))
@@ -152,6 +153,7 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc(organizationSubscriptionsPath, h.methodNotAllowed("GET"))
 	h.mux.HandleFunc(operationsOverviewPath, h.methodNotAllowed("GET"))
 	h.mux.HandleFunc(operationsEndpointsPath, h.methodNotAllowed("GET"))
+	h.mux.HandleFunc(auditLogsPath, h.methodNotAllowed("GET"))
 	h.mux.HandleFunc(eventsPath, h.methodNotAllowed("GET, POST"))
 	h.mux.HandleFunc(eventPath, h.methodNotAllowed("GET"))
 	h.mux.HandleFunc(deliveriesPath, h.methodNotAllowed("GET"))

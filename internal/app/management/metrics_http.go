@@ -31,6 +31,7 @@ var allowedRoutePatterns = map[string]struct{}{
 	organizationSubscriptionsPath: {},
 	operationsOverviewPath:        {},
 	operationsEndpointsPath:       {},
+	auditLogsPath:                 {},
 }
 
 type statusResponseWriter struct {

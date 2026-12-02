@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/metamin44/hookflow/internal/app/accesskeys"
 	"github.com/metamin44/hookflow/internal/modules/audit"
 	"github.com/metamin44/hookflow/internal/modules/endpoint"
 	"github.com/metamin44/hookflow/internal/modules/history"
@@ -71,12 +72,13 @@ type Database interface {
 
 // Service owns the Phase 6 management use cases and their transactions.
 type Service struct {
-	pool      Database
-	provider  kek.Provider
-	maxActive int
-	logger    *slog.Logger
-	random    io.Reader
-	newID     func() (string, error)
+	pool       Database
+	provider   kek.Provider
+	maxActive  int
+	logger     *slog.Logger
+	random     io.Reader
+	newID      func() (string, error)
+	accessKeys *accesskeys.Service
 	// resolver drives the advisory endpoint create/update DNS preflight. A nil
 	// resolver selects net.DefaultResolver.
 	resolver destination.Resolver
@@ -99,13 +101,18 @@ func NewService(pool Database, provider kek.Provider, maxActive int, logger *slo
 	if random == nil {
 		return nil, errors.New("management: randomness source is required")
 	}
+	accessKeysSvc, err := accesskeys.NewService(pool, random)
+	if err != nil {
+		return nil, err
+	}
 	return &Service{
-		pool:      pool,
-		provider:  provider,
-		maxActive: maxActive,
-		logger:    logger,
-		random:    random,
-		newID:     id.NewV7,
+		pool:       pool,
+		provider:   provider,
+		maxActive:  maxActive,
+		logger:     logger,
+		random:     random,
+		newID:      id.NewV7,
+		accessKeys: accessKeysSvc,
 	}, nil
 }
 

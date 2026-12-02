@@ -170,11 +170,15 @@ func TestOpenAPIStructureRefsAndLiveRouterParity(t *testing.T) {
 		"/v1/deliveries/{delivery_id}":                  true,
 		"/v1/deliveries/{delivery_id}/attempts":         true,
 		"/v1/deliveries/{delivery_id}/retry":            true,
+		"/v1/deliveries/retry":                          true,
 		"/v1/organizations/{organization_id}/endpoints": true,
 		"/v1/organizations/{organization_id}/endpoints/{endpoint_id}":                                 true,
+		"/v1/organizations/{organization_id}/endpoints/{endpoint_id}/test":                            true,
 		"/v1/organizations/{organization_id}/endpoints/{endpoint_id}/secret/rotate":                   true,
 		"/v1/organizations/{organization_id}/endpoints/{endpoint_id}/subscriptions":                   true,
 		"/v1/organizations/{organization_id}/endpoints/{endpoint_id}/subscriptions/{subscription_id}": true,
+		"/v1/organizations/{organization_id}/api-keys":                                                true,
+		"/v1/organizations/{organization_id}/api-keys/{api_key_id}":                                   true,
 		"/v1/organizations/{organization_id}/subscription":                                            true,
 		"/v1/organizations/{organization_id}/subscriptions":                                           true,
 		"/v1/organizations/{organization_id}/operations/overview":                                     true,
@@ -249,8 +253,8 @@ func TestOpenAPIStructureRefsAndLiveRouterParity(t *testing.T) {
 		}
 	}
 
-	if totalOps != 25 {
-		t.Fatalf("total OpenAPI HTTP operations = %d, want 25", totalOps)
+	if totalOps != 31 {
+		t.Fatalf("total OpenAPI HTTP operations = %d, want 31", totalOps)
 	}
 
 	// Verify outbound webhook documentation headers match server constants.
@@ -262,8 +266,30 @@ func TestOpenAPIStructureRefsAndLiveRouterParity(t *testing.T) {
 	// Verify Phase 16B audit log read API specification parity.
 	verifyPhase16BAuditLogSpec(t, doc)
 
+	// Verify Phase 16D product APIs specification parity.
+	verifyPhase16DProductAPIsSpec(t, doc)
+
 	// Verify Go domain struct JSON tags match OpenAPI schema properties (zero drift).
 	verifySchemaFieldParity(t, doc.Components["schemas"])
+}
+
+func verifyPhase16DProductAPIsSpec(t *testing.T, doc openAPIDoc) {
+	t.Helper()
+	testOp := doc.Paths["/v1/organizations/{organization_id}/endpoints/{endpoint_id}/test"]["post"].(map[string]any)
+	if !slices.Equal(testOp["x-required-scopes"].([]any), []any{apikey.ScopeEndpointsWrite}) {
+		t.Fatalf("testEndpoint scopes = %v, want [%s]", testOp["x-required-scopes"], apikey.ScopeEndpointsWrite)
+	}
+	if _, has429 := testOp["responses"].(map[string]any)["429"]; !has429 {
+		t.Fatal("testEndpoint missing 429 TooManyRequests response")
+	}
+	bulkOp := doc.Paths["/v1/deliveries/retry"]["post"].(map[string]any)
+	if !slices.Equal(bulkOp["x-required-scopes"].([]any), []any{apikey.ScopeDeliveriesRetry}) {
+		t.Fatalf("bulkRetryDeliveries scopes = %v, want [%s]", bulkOp["x-required-scopes"], apikey.ScopeDeliveriesRetry)
+	}
+	apiKeySchema := doc.Components["schemas"]["APIKey"].(map[string]any)
+	if props, _ := apiKeySchema["properties"].(map[string]any); props["secret_hash"] != nil || props["api_key"] != nil {
+		t.Fatal("APIKey schema must never expose secret_hash or api_key")
+	}
 }
 
 func verifyPhase16BAuditLogSpec(t *testing.T, doc openAPIDoc) {
@@ -420,6 +446,8 @@ func verifyOperationMetadata(t *testing.T, method, pathTemplate string, op map[s
 		apikey.ScopeDeliveriesRetry: true,
 		apikey.ScopeOperationsRead:  true,
 		apikey.ScopeAuditRead:       true,
+		apikey.ScopeAPIKeysRead:     true,
+		apikey.ScopeAPIKeysWrite:    true,
 	}
 	for _, s := range rawScopes {
 		name, _ := s.(string)
@@ -489,6 +517,15 @@ func verifySchemaFieldParity(t *testing.T, schemas map[string]any) {
 		{"AuditLog", reflect.TypeOf(audit.Entry{})},
 		{"AuditLog", reflect.TypeOf(hookflow.AuditLog{})},
 		{"AuditLogListResponse", reflect.TypeOf(hookflow.AuditLogList{})},
+		{"EndpointTestResponse", reflect.TypeOf(hookflow.TestEndpointResult{})},
+		{"BulkRetryDeliveriesRequest", reflect.TypeOf(hookflow.BulkRetryDeliveriesRequest{})},
+		{"BulkRetrySummary", reflect.TypeOf(hookflow.BulkRetrySummary{})},
+		{"BulkRetryDeliveryResult", reflect.TypeOf(hookflow.BulkRetryDeliveryResult{})},
+		{"BulkRetryDeliveriesResponse", reflect.TypeOf(hookflow.BulkRetryDeliveriesResult{})},
+		{"APIKey", reflect.TypeOf(hookflow.APIKey{})},
+		{"CreateAPIKeyRequest", reflect.TypeOf(hookflow.CreateAPIKeyRequest{})},
+		{"CreateAPIKeyResponse", reflect.TypeOf(hookflow.CreateAPIKeyResult{})},
+		{"APIKeyListResponse", reflect.TypeOf(hookflow.APIKeyList{})},
 	}
 
 	for _, pair := range pairs {
@@ -577,6 +614,7 @@ func concretizePath(template string) string {
 		"{subscription_id}", sampleUUID,
 		"{event_id}", sampleUUID,
 		"{delivery_id}", sampleUUID,
+		"{api_key_id}", sampleUUID,
 	)
 	return replacer.Replace(template)
 }

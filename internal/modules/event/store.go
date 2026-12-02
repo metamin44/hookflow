@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -33,6 +34,34 @@ func AppendInsert(batch *pgx.Batch, record Record) {
 		record.ID, record.OrganizationID, record.Type, record.Payload, record.DestinationCount,
 		record.APIKeyID, record.SourceIP,
 	)
+}
+
+// insertEventWithExpirySQL writes an Event with explicit database-sampled
+// timestamps (used for synthetic endpoint-test events with a 24-hour TTL).
+const insertEventWithExpirySQL = `
+INSERT INTO events
+    (id, organization_id, type, payload, destination_count, api_key_id, source_ip, received_at, expires_at)
+VALUES ($1::uuid, $2::uuid, $3, $4::jsonb, $5, $6::uuid, $7::inet, $8::timestamptz, $9::timestamptz)
+RETURNING received_at`
+
+// InsertWithExpiry inserts one Event row immediately with explicit received and
+// expiry timestamps derived from PostgreSQL clock_timestamp().
+func InsertWithExpiry(ctx context.Context, q Querier, record Record, ttl time.Duration) (time.Time, error) {
+	if ttl <= 0 {
+		return time.Time{}, errors.New("event expiry ttl must be positive")
+	}
+	var now time.Time
+	if err := q.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&now); err != nil {
+		return time.Time{}, fmt.Errorf("sample event timestamp: %w", err)
+	}
+	var receivedAt time.Time
+	if err := q.QueryRow(ctx, insertEventWithExpirySQL,
+		record.ID, record.OrganizationID, record.Type, record.Payload, record.DestinationCount,
+		record.APIKeyID, record.SourceIP, now, now.Add(ttl),
+	).Scan(&receivedAt); err != nil {
+		return time.Time{}, fmt.Errorf("insert event: %w", err)
+	}
+	return receivedAt, nil
 }
 
 const loadEventSQL = `

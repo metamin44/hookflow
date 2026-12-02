@@ -30,6 +30,7 @@ const (
 	CursorEndpointSubscriptions     = "endpoint_subscriptions"
 	CursorOrganizationSubscriptions = "organization_subscriptions"
 	CursorAuditLogs                 = "audit_logs"
+	CursorAPIKeys                   = "api_keys"
 )
 
 // Cursor is the decoded, authenticated pagination position. Time, Value, Number,

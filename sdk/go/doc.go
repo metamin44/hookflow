@@ -2,15 +2,17 @@
 // HookFlow HTTP API.
 //
 // The SDK covers all HookFlow /v1 routes (event ingestion, delivery history,
-// manual delivery retry, endpoint management, endpoint subscriptions,
-// organization subscriptions, operational observability, and organization audit
-// logs) as well as the unauthenticated /health/live and /health/ready probes.
+// manual and bulk delivery retry, endpoint management and test/ping, endpoint
+// subscriptions, organization API key management, organization subscriptions,
+// operational observability, and organization audit logs) as well as the
+// unauthenticated /health/live and /health/ready probes.
 //
 // # Safety and Contract Guarantees
 //
 //   - Zero third-party dependencies: uses only the Go standard library.
-//   - Explicit idempotency: IngestEvent and RetryDelivery require a caller-supplied
-//     Idempotency-Key and never silently generate or replace it.
+//   - Explicit idempotency: IngestEvent, RetryDelivery, BulkRetryDeliveries,
+//     and TestEndpoint require a caller-supplied Idempotency-Key and never
+//     silently generate or replace it.
 //   - Safe retries: automatic retries are disabled by default; when explicitly
 //     enabled via WithGETRetryPolicy, retries apply strictly to GET requests and
 //     never to mutations (POST, PATCH, PUT, DELETE).

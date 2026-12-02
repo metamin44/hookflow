@@ -142,6 +142,16 @@ func (a *Authenticator) EnablePositiveCache(ttl time.Duration) error {
 	return nil
 }
 
+// EvictKey immediately removes any locally cached positive authentication
+// entries for (organizationID, keyID). Cross-replica caching still adheres
+// to the bounded <= 30s positive-cache TTL.
+func (a *Authenticator) EvictKey(organizationID, keyID string) {
+	if a == nil || a.cache == nil {
+		return
+	}
+	a.cache.evictKey(organizationID, keyID)
+}
+
 // Authenticate verifies the Authorization header and returns the tenant
 // identity plus its effective scopes. Organization state is reported to the
 // caller; suspended and archived organizations authenticate so that their

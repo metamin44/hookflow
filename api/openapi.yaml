@@ -24,6 +24,8 @@ info:
     - `deliveries:retry` — Manually create a new delivery generation from a terminal failed delivery (independent; does **not** imply `deliveries:read`).
     - `operations:read` — Read derived operational overview and endpoint health aggregates (independent).
     - `audit:read` — Read organization audit logs (independent).
+    - `api_keys:read` — Read non-secret metadata of organization API keys (implied by `api_keys:write`).
+    - `api_keys:write` — Create and revoke organization API keys within the caller's effective scope ceiling (implies `api_keys:read`).
 
     Cross-tenant resource access and invalid UUID path parameters uniformly
     return `404` (`code: "not_found"`).
@@ -73,6 +75,8 @@ servers:
     description: Local development API server (default HOOKFLOW_API_ADDR=:8080)
 
 tags:
+  - name: API Keys
+    description: Organization-scoped API key metadata, creation, and revocation.
   - name: Audit Logs
     description: Organization administrative audit trail queries.
   - name: Deliveries
@@ -860,6 +864,75 @@ paths:
         "500":
           $ref: "#/components/responses/InternalError"
 
+  /v1/deliveries/retry:
+    post:
+      operationId: bulkRetryDeliveries
+      summary: Retry a bounded batch of failed deliveries
+      description: |
+        Retries 1 to 100 explicit canonical `delivery_ids` in a single atomic
+        database transaction using deterministic lock ordering (`organization ->
+        sorted endpoints -> sorted source deliveries`). Preserves original
+        request ordering and reports per-item `retried` / `failed` outcomes.
+        Foreign-tenant and nonexistent delivery IDs uniformly report
+        `error_code: "not_found"`.
+
+        Requires `Idempotency-Key` (72-hour window) and `deliveries:retry`
+        scope. Replays within 72 hours with an identical ordered ID list return
+        the exact stored outcome with `HookFlow-Idempotent-Replay: true`.
+      tags:
+        - Deliveries
+      security:
+        - BearerAuth: []
+      x-required-scopes:
+        - deliveries:retry
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKeyHeader"
+      requestBody:
+        required: true
+        description: Explicit list of 1 to 100 unique canonical delivery UUIDs.
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BulkRetryDeliveriesRequest"
+      responses:
+        "200":
+          description: Bulk retry completed (or idempotently replayed within 72 hours) with per-item outcomes.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+            HookFlow-Idempotent-Replay:
+              $ref: "#/components/headers/IdempotentReplay"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BulkRetryDeliveriesResponse"
+        "400":
+          description: Invalid `Idempotency-Key`, duplicate JSON key, unknown field, empty/over-limit/duplicate/malformed `delivery_ids`.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Insufficient scope (`insufficient_scope`) or inactive organization (`organization_suspended`, `organization_archived`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "409":
+          description: Idempotency key reused with a different `delivery_ids` payload (`idempotency_key_conflict`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
   /v1/organizations/{organization_id}/endpoints/{endpoint_id}/secret/rotate:
     post:
       operationId: rotateEndpointSecret
@@ -1429,6 +1502,83 @@ paths:
         "500":
           $ref: "#/components/responses/InternalError"
 
+  /v1/organizations/{organization_id}/endpoints/{endpoint_id}/test:
+    post:
+      operationId: testEndpoint
+      summary: Send an asynchronous synthetic test delivery to an active endpoint
+      description: |
+        Enqueues one synthetic reserved-type (`hookflow.endpoint.test`) event
+        and a single targeted `pending` delivery through the standard outbox
+        and SSRF-enforced worker pipeline without triggering subscription
+        fan-out. Synthetic test events expire after 24 hours and are exempt
+        from customer usage/quota accounting.
+
+        Requires `Idempotency-Key`, `endpoints:write` scope, an active
+        organization, and a live `active` endpoint. Enforces a dedicated
+        per-organization rate limit of 10 requests/minute (burst 5).
+      tags:
+        - Endpoints
+      security:
+        - BearerAuth: []
+      x-required-scopes:
+        - endpoints:write
+      parameters:
+        - $ref: "#/components/parameters/OrganizationIDPath"
+        - $ref: "#/components/parameters/EndpointIDPath"
+        - $ref: "#/components/parameters/IdempotencyKeyHeader"
+      requestBody:
+        required: false
+        description: Optional empty JSON object `{}`. Unknown fields or non-object bodies are rejected with `400`.
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+      responses:
+        "202":
+          description: Synthetic test delivery accepted and queued for worker execution (or idempotently replayed).
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+            Location:
+              $ref: "#/components/headers/Location"
+            HookFlow-Idempotent-Replay:
+              $ref: "#/components/headers/IdempotentReplay"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EndpointTestResponse"
+        "400":
+          description: Missing/invalid `Idempotency-Key` or invalid request body.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Insufficient scope (`insufficient_scope`) or inactive organization (`organization_suspended`, `organization_archived`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "409":
+          description: Endpoint is paused (`endpoint_ineligible`) or `Idempotency-Key` conflict (`idempotency_key_conflict`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
   /v1/organizations/{organization_id}/audit-logs:
     get:
       operationId: listAuditLogs
@@ -1517,6 +1667,215 @@ paths:
           $ref: "#/components/responses/NotFound"
         "405":
           $ref: "#/components/responses/MethodNotAllowed"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/organizations/{organization_id}/api-keys:
+    get:
+      operationId: listAPIKeys
+      summary: List organization API keys (metadata only)
+      description: |
+        Returns one newest-first (`created_at DESC, id DESC`) keyset-paginated
+        page of API key metadata for the authenticated organization. Secret
+        hashes and raw tokens are never returned.
+
+        **Required scope:** `api_keys:read` (implied by `api_keys:write`).
+      tags:
+        - API Keys
+      security:
+        - BearerAuth: []
+      x-required-scopes:
+        - api_keys:read
+      parameters:
+        - $ref: "#/components/parameters/OrganizationIDPath"
+        - name: status
+          in: query
+          required: false
+          description: Filter keys by lifecycle state (`active`, `revoked`, or `all`; default `all`).
+          schema:
+            type: string
+            enum:
+              - active
+              - revoked
+              - all
+        - $ref: "#/components/parameters/CursorQuery"
+        - $ref: "#/components/parameters/PageSizeQuery"
+      responses:
+        "200":
+          description: One keyset-paginated page of API key metadata.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/APIKeyListResponse"
+        "400":
+          description: Unknown/invalid filter, invalid page size, or invalid cursor.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/ForbiddenScope"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    post:
+      operationId: createAPIKey
+      summary: Create an organization API key
+      description: |
+        Mints a new organization API key and returns its raw Bearer token
+        exactly once alongside metadata. Enforces explicit `scopes` that must
+        be a subset of the caller API key's effective scopes, rejects past
+        `expires_at` timestamps, and enforces a maximum of 50 active keys per
+        organization.
+
+        **Required scope:** `api_keys:write`.
+      tags:
+        - API Keys
+      security:
+        - BearerAuth: []
+      x-required-scopes:
+        - api_keys:write
+      parameters:
+        - $ref: "#/components/parameters/OrganizationIDPath"
+      requestBody:
+        required: true
+        description: API key creation parameters with mandatory explicit scope subset.
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateAPIKeyRequest"
+      responses:
+        "201":
+          description: API key created. Raw `api_key` token is disclosed once.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+            Location:
+              $ref: "#/components/headers/Location"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateAPIKeyResponse"
+        "400":
+          description: Invalid `name`, missing/invalid `scopes`, past/invalid `expires_at`, unknown field, or forbidden field.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Insufficient scope / scope escalation (`insufficient_scope`) or inactive organization (`organization_suspended`, `organization_archived`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "409":
+          description: Duplicate active key name (`api_key_name_conflict`) or 50 active keys cap reached (`active_api_key_cap`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/organizations/{organization_id}/api-keys/{api_key_id}:
+    get:
+      operationId: getAPIKey
+      summary: Get metadata for one organization API key
+      description: |
+        Returns non-secret metadata for a single organization API key.
+        **Required scope:** `api_keys:read`.
+      tags:
+        - API Keys
+      security:
+        - BearerAuth: []
+      x-required-scopes:
+        - api_keys:read
+      parameters:
+        - $ref: "#/components/parameters/OrganizationIDPath"
+        - $ref: "#/components/parameters/APIKeyIDPath"
+      responses:
+        "200":
+          description: API key metadata.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/APIKey"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/ForbiddenScope"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    delete:
+      operationId: revokeAPIKey
+      summary: Idempotently revoke an organization API key
+      description: |
+        Marks the target API key revoked and immediately evicts it from the
+        handling replica's local positive-auth cache (if enabled). Self-revocation
+        of the currently authenticated key is rejected with `409
+        self_revocation_forbidden`.
+
+        **Required scope:** `api_keys:write`.
+      tags:
+        - API Keys
+      security:
+        - BearerAuth: []
+      x-required-scopes:
+        - api_keys:write
+      parameters:
+        - $ref: "#/components/parameters/OrganizationIDPath"
+        - $ref: "#/components/parameters/APIKeyIDPath"
+      responses:
+        "200":
+          description: API key revoked (or already revoked).
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/APIKey"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Insufficient scope (`insufficient_scope`) or archived organization (`organization_archived`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "409":
+          description: Caller attempted to revoke its own API key (`self_revocation_forbidden`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
         "500":
           $ref: "#/components/responses/InternalError"
 
@@ -1654,6 +2013,11 @@ components:
       description: Comma-separated HTTP methods supported on this path.
       schema:
         type: string
+    RetryAfter:
+      description: Seconds to wait before retrying after rate limiting (`HTTP 429`).
+      schema:
+        type: integer
+        minimum: 1
 
   parameters:
     OrganizationIDPath:
@@ -1689,6 +2053,13 @@ components:
       in: path
       required: true
       description: Target canonical lowercase delivery UUID.
+      schema:
+        $ref: "#/components/schemas/CanonicalUUID"
+    APIKeyIDPath:
+      name: api_key_id
+      in: path
+      required: true
+      description: Target canonical lowercase API key UUID.
       schema:
         $ref: "#/components/schemas/CanonicalUUID"
     IdempotencyKeyHeader:
@@ -1826,6 +2197,15 @@ components:
             $ref: "#/components/schemas/ProblemDetails"
     SecretProviderUnavailable:
       description: Configured KEK provider is temporarily unavailable (`secret_provider_unavailable`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+    TooManyRequests:
+      description: Rate limit exceeded (`rate_limit_exceeded`).
+      headers:
+        Retry-After:
+          $ref: "#/components/headers/RetryAfter"
       content:
         application/problem+json:
           schema:
@@ -2415,12 +2795,14 @@ components:
     AllowedCustomHeaders:
       type: object
       description: |
-        Allowlisted custom headers transmitted with outbound webhook deliveries.
-        Header names are normalized to lowercase and restricted to:
-        `x-tenant`, `x-tenant-id`, `x-trace-id`, `x-event-version`,
-        `x-token-count`, and `x-tokenizer-version`. Credential-bearing and
-        unsupported names are rejected with `400 invalid_headers`. Max 32
-        entries, 4096 bytes per value, 16 KiB combined.
+        Custom `X-*` HTTP headers transmitted with outbound webhook deliveries.
+        Names must be syntactically valid RFC 7230 tokens starting with `X-`
+        (length > 2) and are canonicalized to lowercase. Credential-bearing
+        headers (`Authorization`, `X-API-Key`, etc.) and reserved transport,
+        hop-by-hop, proxy, forwarding (`X-Forwarded-*`, `X-Real-IP`), and
+        HookFlow/webhook protocol (`X-HookFlow-*`, `HookFlow-*`, `Webhook-*`,
+        `X-Webhook-*`) headers are rejected with `400 invalid_headers`. Max 32
+        entries, 256 bytes per name, 4096 bytes per value, 16 KiB combined.
       maxProperties: 32
       additionalProperties:
         type: string
@@ -3066,5 +3448,258 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/AuditLog"
+        next_cursor:
+          type: string
+
+    EndpointTestResponse:
+      type: object
+      description: Accepted synthetic endpoint test event and targeted delivery summary.
+      additionalProperties: false
+      required:
+        - event_id
+        - delivery_id
+        - endpoint_id
+        - event_type
+        - status
+        - created_at
+      properties:
+        event_id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        delivery_id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        endpoint_id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        event_type:
+          type: string
+          const: hookflow.endpoint.test
+        status:
+          type: string
+          const: accepted
+        created_at:
+          type: string
+          format: date-time
+
+    BulkRetryDeliveriesRequest:
+      type: object
+      description: Explicit bounded list of source delivery UUIDs to retry.
+      additionalProperties: false
+      required:
+        - delivery_ids
+      properties:
+        delivery_ids:
+          type: array
+          minItems: 1
+          maxItems: 100
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/CanonicalUUID"
+
+    BulkRetrySummary:
+      type: object
+      additionalProperties: false
+      required:
+        - requested
+        - retried
+        - failed
+      properties:
+        requested:
+          type: integer
+          minimum: 1
+          maximum: 100
+        retried:
+          type: integer
+          minimum: 0
+        failed:
+          type: integer
+          minimum: 0
+
+    BulkRetryDeliveryResult:
+      type: object
+      additionalProperties: false
+      required:
+        - delivery_id
+        - status
+      properties:
+        delivery_id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        status:
+          type: string
+          enum:
+            - retried
+            - failed
+        new_delivery_id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        event_id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        endpoint_id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        generation:
+          type: integer
+          minimum: 2
+        state:
+          $ref: "#/components/schemas/DeliveryState"
+        created_at:
+          type: string
+          format: date-time
+        error_code:
+          type: string
+
+    BulkRetryDeliveriesResponse:
+      type: object
+      description: Aggregate summary and ordered per-item results of a bulk retry request.
+      additionalProperties: false
+      required:
+        - summary
+        - results
+      properties:
+        summary:
+          $ref: "#/components/schemas/BulkRetrySummary"
+        results:
+          type: array
+          items:
+            $ref: "#/components/schemas/BulkRetryDeliveryResult"
+
+    APIKey:
+      type: object
+      description: Organization API key metadata (never contains raw key or secret hash).
+      additionalProperties: false
+      required:
+        - id
+        - organization_id
+        - name
+        - key_prefix
+        - hash_algorithm
+        - scopes
+        - last_used_at
+        - expires_at
+        - revoked_at
+        - created_at
+      properties:
+        id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        organization_id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        name:
+          type: string
+          minLength: 1
+          maxLength: 80
+        key_prefix:
+          type: string
+        hash_algorithm:
+          type: string
+          const: argon2id
+        scopes:
+          type: array
+          items:
+            type: string
+        last_used_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+        expires_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+        revoked_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+
+    CreateAPIKeyRequest:
+      type: object
+      description: Parameters for minting an organization API key within the caller's scope ceiling.
+      additionalProperties: false
+      required:
+        - name
+        - scopes
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 80
+        scopes:
+          type: array
+          minItems: 1
+          items:
+            type: string
+        expires_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+
+    CreateAPIKeyResponse:
+      type: object
+      description: Newly created API key metadata together with the one-time raw Bearer key.
+      additionalProperties: false
+      required:
+        - id
+        - organization_id
+        - name
+        - key_prefix
+        - hash_algorithm
+        - scopes
+        - last_used_at
+        - expires_at
+        - revoked_at
+        - created_at
+        - api_key
+      properties:
+        id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        organization_id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        name:
+          type: string
+          minLength: 1
+          maxLength: 80
+        key_prefix:
+          type: string
+        hash_algorithm:
+          type: string
+          const: argon2id
+        scopes:
+          type: array
+          items:
+            type: string
+        last_used_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+        expires_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+        revoked_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+        api_key:
+          type: string
+          description: One-time Bearer token (disclosed only on creation).
+
+    APIKeyListResponse:
+      type: object
+      description: Keyset-paginated list of API key metadata for an organization.
+      additionalProperties: false
+      required:
+        - api_keys
+      properties:
+        api_keys:
+          type: array
+          items:
+            $ref: "#/components/schemas/APIKey"
         next_cursor:
           type: string

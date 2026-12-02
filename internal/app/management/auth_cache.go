@@ -134,3 +134,23 @@ func (c *positiveAuthCache) set(token string, identity Identity, scopes apikey.S
 	}
 	c.entries[digest] = c.lru.PushFront(entry)
 }
+
+// evictKey immediately removes all local positive-cache entries belonging to
+// (organizationID, keyID).
+func (c *positiveAuthCache) evictKey(organizationID, keyID string) {
+	if c == nil || organizationID == "" || keyID == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	for elem := c.lru.Front(); elem != nil; {
+		next := elem.Next()
+		entry := elem.Value.(*authCacheEntry)
+		if entry.identity.OrganizationID == organizationID && entry.identity.APIKeyID == keyID {
+			c.lru.Remove(elem)
+			delete(c.entries, entry.key)
+		}
+		elem = next
+	}
+}

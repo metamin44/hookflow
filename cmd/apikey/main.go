@@ -29,7 +29,7 @@ commands:
   list    -organization <uuid>
   revoke  -organization <uuid> -id <uuid>
 
-scopes: events:write, endpoints:read, endpoints:write, endpoints:secrets:rotate, billing:read, billing:write, deliveries:read, deliveries:retry, operations:read, audit:read
+scopes: events:write, endpoints:read, endpoints:write, endpoints:secrets:rotate, billing:read, billing:write, deliveries:read, deliveries:retry, operations:read, audit:read, api_keys:read, api_keys:write
 `
 
 func main() {

@@ -74,7 +74,7 @@ func TestAuditLogsReadAuthorizationIsolationAndExposureIntegration(t *testing.T)
 
 	// Drive real mutations through existing management/billing/apikey services.
 	created := f.createEndpoint(writeToken,
-		fmt.Sprintf(`{"name":"audit-ep","url":"https://example.test/audit","http_headers":{"x-api-secret":%q}}`, secretHeaderVal),
+		fmt.Sprintf(`{"name":"audit-ep","url":"https://example.test/audit","http_headers":{"x-tenant":%q}}`, secretHeaderVal),
 		"User-Agent", customUA)
 	epSecret := created.Secret
 	if !strings.HasPrefix(epSecret, "whsec_") {

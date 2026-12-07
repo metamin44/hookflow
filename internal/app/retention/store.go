@@ -17,6 +17,8 @@ type BatchResult struct {
 	DeliveriesDeleted    int
 	EventsDeleted        int
 	EndpointsScrubbed    int
+	SessionsDeleted      int
+	InvitationsDeleted   int
 }
 
 // Store executes bounded, transaction-isolated retention purge statements.
@@ -242,4 +244,48 @@ func (s *Store) ScrubSoftDeletedEndpointSecretsBatch(ctx context.Context, now ti
 		return 0, errors.New("retention: batch limit must be positive")
 	}
 	return s.execBatch(ctx, "endpoint_secret_scrub", scrubSoftDeletedEndpointSecretsSQL, now.UTC().Add(-grace), limit)
+}
+
+const purgeExpiredSessionsSQL = `
+DELETE FROM user_sessions
+ WHERE id IN (
+     SELECT id
+       FROM user_sessions
+      WHERE (revoked_at IS NOT NULL AND revoked_at <= $1::timestamptz)
+         OR absolute_expires_at <= $1::timestamptz
+         OR idle_expires_at <= $1::timestamptz
+      ORDER BY absolute_expires_at, id
+      LIMIT $2
+      FOR UPDATE SKIP LOCKED
+ )`
+
+const purgeExpiredInvitationsSQL = `
+DELETE FROM organization_invitations
+ WHERE id IN (
+     SELECT id
+       FROM organization_invitations
+      WHERE (revoked_at IS NOT NULL AND revoked_at <= $1::timestamptz)
+         OR (accepted_at IS NOT NULL AND accepted_at <= $1::timestamptz)
+         OR expires_at <= $1::timestamptz
+      ORDER BY expires_at, id
+      LIMIT $2
+      FOR UPDATE SKIP LOCKED
+ )`
+
+// PurgeExpiredSessionsBatch deletes at most limit expired or revoked human
+// session rows older than now - grace.
+func (s *Store) PurgeExpiredSessionsBatch(ctx context.Context, now time.Time, grace time.Duration, limit int) (int, error) {
+	if limit <= 0 {
+		return 0, errors.New("retention: batch limit must be positive")
+	}
+	return s.execBatch(ctx, "user_sessions", purgeExpiredSessionsSQL, now.UTC().Add(-grace), limit)
+}
+
+// PurgeExpiredInvitationsBatch deletes at most limit expired, revoked, or
+// accepted organization invitations older than now - grace.
+func (s *Store) PurgeExpiredInvitationsBatch(ctx context.Context, now time.Time, grace time.Duration, limit int) (int, error) {
+	if limit <= 0 {
+		return 0, errors.New("retention: batch limit must be positive")
+	}
+	return s.execBatch(ctx, "organization_invitations", purgeExpiredInvitationsSQL, now.UTC().Add(-grace), limit)
 }

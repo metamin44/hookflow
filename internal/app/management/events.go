@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	eventapp "github.com/metamin44/hookflow/internal/app/event"
+	"github.com/metamin44/hookflow/internal/modules/audit"
 	"github.com/metamin44/hookflow/internal/modules/event"
 	"github.com/metamin44/hookflow/internal/modules/organization"
 )
@@ -42,6 +43,10 @@ type ingestResponse struct {
 func (h *Handler) ingestEvent(w http.ResponseWriter, r *http.Request) {
 	identity, scopes, ok := h.authenticate(w, r)
 	if !ok {
+		return
+	}
+	if identity.EffectiveActorType() == audit.ActorUser {
+		h.writeError(w, r, forbidden("api_key_required", "event ingestion requires an API key"))
 		return
 	}
 	if !scopes.AllowsEventsWrite() {

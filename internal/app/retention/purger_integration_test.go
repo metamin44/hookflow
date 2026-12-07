@@ -576,3 +576,95 @@ func TestEndpointSecretScrub30DayGraceBoundariesDependenciesConcurrencyAndKEKAud
 		t.Fatalf("idempotent scrub = (%d, %v), want (0, nil)", n, err)
 	}
 }
+
+func TestRetentionPurgerSessionsAndInvitationsIntegration(t *testing.T) {
+	cfg, err := config.Load()
+	if err != nil {
+		t.Skipf("database config unavailable: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	pool, err := database.NewPool(ctx, cfg.Database)
+	if err != nil {
+		t.Fatalf("NewPool: %v", err)
+	}
+	t.Cleanup(pool.Close)
+
+	mustID := func() string {
+		v, err := id.NewV7()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	orgID := mustID()
+	userID := mustID()
+	t.Cleanup(func() {
+		_, _ = pool.Raw().Exec(context.Background(), `DELETE FROM organizations WHERE id = $1::uuid`, orgID)
+		_, _ = pool.Raw().Exec(context.Background(), `DELETE FROM users WHERE id = $1::uuid`, userID)
+	})
+	if _, err := pool.Raw().Exec(ctx,
+		`INSERT INTO organizations (id, name, status) VALUES ($1::uuid, $2, 'active')`,
+		orgID, "ret-ident-"+orgID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Raw().Exec(ctx,
+		`INSERT INTO users (id, email, name, status) VALUES ($1::uuid, $2, 'Ret User', 'active')`,
+		userID, "ret-"+userID+"@example.test"); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	oldTime := now.Add(-40 * 24 * time.Hour)
+	oldExpiry := now.Add(-35 * 24 * time.Hour)
+	freshExpiry := now.Add(24 * time.Hour)
+
+	sessOld := mustID()
+	sessLive := mustID()
+	invOld := mustID()
+	invLive := mustID()
+
+	if _, err := pool.Raw().Exec(ctx,
+		`INSERT INTO user_sessions (id, user_id, token_hash, created_at, last_seen_at, idle_expires_at, absolute_expires_at)
+		 VALUES ($1::uuid, $2::uuid, $3, $4, $4, $5, $5),
+		        ($6::uuid, $2::uuid, $7, $8, $8, $9, $9)`,
+		sessOld, userID, bytes.Repeat([]byte{0x01}, 32), oldTime, oldExpiry,
+		sessLive, bytes.Repeat([]byte{0x02}, 32), now, freshExpiry,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Raw().Exec(ctx,
+		`INSERT INTO organization_invitations (id, organization_id, email, role, token_hash, created_at, expires_at)
+		 VALUES ($1::uuid, $2::uuid, $3, 'member', $4, $5, $6),
+		        ($7::uuid, $2::uuid, $8, 'viewer', $9, $10, $11)`,
+		invOld, orgID, "old-"+orgID+"@example.test", bytes.Repeat([]byte{0x03}, 32), oldTime, oldExpiry,
+		invLive, "live-"+orgID+"@example.test", bytes.Repeat([]byte{0x04}, 32), now, freshExpiry,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := NewStore(pool.Raw())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.PurgeExpiredSessionsBatch(ctx, now, DefaultSessionsRetention, 50); err != nil {
+		t.Fatalf("PurgeExpiredSessionsBatch: %v", err)
+	}
+	if _, err := store.PurgeExpiredInvitationsBatch(ctx, now, DefaultInvitationsRetention, 50); err != nil {
+		t.Fatalf("PurgeExpiredInvitationsBatch: %v", err)
+	}
+
+	exists := func(table, rowID string) bool {
+		var ok bool
+		if err := pool.Raw().QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM "+table+" WHERE id = $1::uuid)", rowID).Scan(&ok); err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+	if exists("user_sessions", sessOld) || !exists("user_sessions", sessLive) {
+		t.Fatal("unexpected session retention outcome")
+	}
+	if exists("organization_invitations", invOld) || !exists("organization_invitations", invLive) {
+		t.Fatal("unexpected invitation retention outcome")
+	}
+}

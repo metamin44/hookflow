@@ -75,7 +75,7 @@ func decodeAuditLogListQuery(values url.Values) (AuditLogListQuery, *HTTPError) 
 		query.TargetType = values.Get("target_type")
 		if !audit.IsTargetType(query.TargetType) {
 			return query, fieldRejection("target_type", "invalid_target_type",
-				"target_type must be one of endpoint, endpoint_subscription, organization_subscription, api_key, delivery")
+				"target_type must be one of endpoint, endpoint_subscription, organization_subscription, api_key, delivery, user, organization_member, session, invitation")
 		}
 	}
 	if query.TargetID, appErr = decodeUUIDFilter(values, "target_id"); appErr != nil {
@@ -192,7 +192,7 @@ func (h *Handler) listAuditLogs(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, r, appErr)
 		return
 	}
-	result, err := h.service.ListAuditLogs(r.Context(), identity.OrganizationID, query, cursorKey(r))
+	result, err := h.service.ListAuditLogs(r.Context(), identity.OrganizationID, query, h.cursorKey(r))
 	if err != nil {
 		h.writeError(w, r, err)
 		return

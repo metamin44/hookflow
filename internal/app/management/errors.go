@@ -40,6 +40,14 @@ func unauthorized(code, detail string) *HTTPError {
 	}
 }
 
+func unauthorizedSession(code, detail string) *HTTPError {
+	return &HTTPError{
+		Status: http.StatusUnauthorized,
+		Code:   code,
+		Detail: detail,
+	}
+}
+
 func forbidden(code, detail string) *HTTPError {
 	return &HTTPError{Status: http.StatusForbidden, Code: code, Detail: detail}
 }

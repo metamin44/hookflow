@@ -42,7 +42,7 @@ func (h *Handler) listEvents(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, r, appErr)
 		return
 	}
-	result, err := h.service.ListEvents(r.Context(), identity.OrganizationID, query, cursorKey(r))
+	result, err := h.service.ListEvents(r.Context(), identity.OrganizationID, query, h.cursorKey(r))
 	if err != nil {
 		h.writeError(w, r, err)
 		return
@@ -87,7 +87,7 @@ func (h *Handler) listDeliveries(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, r, appErr)
 		return
 	}
-	result, err := h.service.ListDeliveries(r.Context(), identity.OrganizationID, query, cursorKey(r))
+	result, err := h.service.ListDeliveries(r.Context(), identity.OrganizationID, query, h.cursorKey(r))
 	if err != nil {
 		h.writeError(w, r, err)
 		return
@@ -137,7 +137,7 @@ func (h *Handler) listDeliveryAttempts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result, err := h.service.ListDeliveryAttempts(r.Context(), identity.OrganizationID, deliveryID,
-		cursor, pageSize, cursorKey(r))
+		cursor, pageSize, h.cursorKey(r))
 	if err != nil {
 		h.writeError(w, r, err)
 		return
@@ -145,12 +145,16 @@ func (h *Handler) listDeliveryAttempts(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, attemptsListResponse(result))
 }
 
-func cursorKey(r *http.Request) []byte {
-	token, ok := bearerToken(r.Header.Get("Authorization"))
-	if !ok {
-		return nil
+func (h *Handler) cursorKey(r *http.Request) []byte {
+	if token, ok := bearerToken(r.Header.Get("Authorization")); ok {
+		return history.KeyFromToken(token)
 	}
-	return history.KeyFromToken(token)
+	if h != nil && h.sessionAuth != nil {
+		if sessToken, present, valid := h.sessionAuth.extractSessionCookie(r); present && valid {
+			return history.KeyFromToken(sessToken)
+		}
+	}
+	return nil
 }
 
 func pathUUID(value string) bool {

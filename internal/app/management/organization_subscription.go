@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/metamin44/hookflow/internal/modules/apikey"
 	"github.com/metamin44/hookflow/internal/modules/audit"
 	"github.com/metamin44/hookflow/internal/modules/history"
 	"github.com/metamin44/hookflow/internal/modules/organization"
@@ -116,6 +117,9 @@ func (s *Service) PutOrganizationSubscription(ctx context.Context, identity Iden
 		if err != nil {
 			return err
 		}
+		if err := s.authorizeHumanScopeInTx(ctx, tx, identity, apikey.Set.AllowsBillingWrite); err != nil {
+			return err
+		}
 		if status == organization.StatusArchived {
 			return forbidden("organization_archived", "archived organizations reject management writes")
 		}
@@ -183,6 +187,9 @@ func (s *Service) CancelOrganizationSubscription(ctx context.Context, identity I
 	txErr := s.inTx(ctx, func(tx pgx.Tx) error {
 		status, err := organization.Lock(ctx, tx, identity.OrganizationID)
 		if err != nil {
+			return err
+		}
+		if err := s.authorizeHumanScopeInTx(ctx, tx, identity, apikey.Set.AllowsBillingWrite); err != nil {
 			return err
 		}
 		if status == organization.StatusArchived {

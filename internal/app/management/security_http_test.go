@@ -61,7 +61,8 @@ func (s *secKeyStore) QueryRow(_ context.Context, _ string, args ...any) pgx.Row
 	return fakeRow{values: []any{
 		rec.ID, rec.OrganizationID, rec.Name, rec.KeyPrefix,
 		rec.SecretHash, rec.HashAlgorithm, rec.Scopes,
-		rec.LastUsedAt, rec.ExpiresAt, rec.RevokedAt, rec.CreatedAt,
+		rec.LastUsedAt, rec.ExpiresAt, rec.RevokedAt,
+		rec.CreatedByUserID, rec.RevokedByUserID, rec.CreatedAt,
 		rec.OrganizationStatus,
 	}}
 }

@@ -34,6 +34,7 @@ const (
 type Handler struct {
 	service             *Service
 	auth                *Authenticator
+	sessionAuth         *SessionAuthenticator
 	events              EventAcceptor
 	limiter             *RateLimiter
 	endpointTestLimiter *EndpointTestRateLimiter
@@ -41,6 +42,14 @@ type Handler struct {
 	metrics             *observability.Metrics
 	logger              *slog.Logger
 	mux                 *http.ServeMux
+}
+
+// SetSessionAuthenticator attaches human cookie/session authentication,
+// CORS/CSRF origin checking, and RBAC authorization.
+func (h *Handler) SetSessionAuthenticator(sa *SessionAuthenticator) {
+	if h != nil {
+		h.sessionAuth = sa
+	}
 }
 
 // SetTrustedProxyCIDRs configures trusted reverse-proxy CIDRs used for
@@ -112,6 +121,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set(RequestIDHeader, reqID)
 	ctx := withRequestAuthState(WithRequestID(r.Context(), reqID))
 	req := r.WithContext(ctx)
+	if h.sessionAuth != nil && h.sessionAuth.applyCORS(w, req) {
+		return
+	}
 	if h.metrics == nil {
 		h.mux.ServeHTTP(w, req)
 		return
@@ -133,6 +145,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) routes() {
+	h.mux.HandleFunc("POST "+authLoginPath, h.authLogin)
+	h.mux.HandleFunc("POST "+authLogoutPath, h.authLogout)
+	h.mux.HandleFunc("POST "+authLogoutAllPath, h.authLogoutAll)
+	h.mux.HandleFunc("GET "+authMePath, h.authMe)
+	h.mux.HandleFunc("POST "+authCurrentOrgSwitchPath, h.authSwitchOrganization)
+	h.mux.HandleFunc("GET "+authSessionsPath, h.authListSessions)
+	h.mux.HandleFunc("DELETE "+authSessionPath, h.authRevokeSession)
+	h.mux.HandleFunc("POST "+authPasswordPath, h.authChangePassword)
+
 	h.mux.HandleFunc("POST "+eventsPath, h.ingestEvent)
 	h.mux.HandleFunc("GET "+eventsPath, h.listEvents)
 	h.mux.HandleFunc("GET "+eventPath, h.getEvent)
@@ -167,6 +188,21 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("GET "+operationsEndpointsPath, h.getOperationalEndpointHealth)
 	h.mux.HandleFunc("GET "+auditLogsPath, h.listAuditLogs)
 
+	h.mux.HandleFunc("GET "+membersPath, h.listMembers)
+	h.mux.HandleFunc("PATCH "+memberPath, h.updateMemberRole)
+	h.mux.HandleFunc("DELETE "+memberPath, h.removeMember)
+	h.mux.HandleFunc("POST "+invitationsPath, h.createInvitation)
+	h.mux.HandleFunc("POST "+acceptInvitationURL, h.acceptInvitation)
+
+	h.mux.HandleFunc(authLoginPath, h.methodNotAllowed("POST"))
+	h.mux.HandleFunc(authLogoutPath, h.methodNotAllowed("POST"))
+	h.mux.HandleFunc(authLogoutAllPath, h.methodNotAllowed("POST"))
+	h.mux.HandleFunc(authMePath, h.methodNotAllowed("GET"))
+	h.mux.HandleFunc(authCurrentOrgSwitchPath, h.methodNotAllowed("POST"))
+	h.mux.HandleFunc(authSessionsPath, h.methodNotAllowed("GET"))
+	h.mux.HandleFunc(authSessionPath, h.methodNotAllowed("DELETE"))
+	h.mux.HandleFunc(authPasswordPath, h.methodNotAllowed("POST"))
+
 	h.mux.HandleFunc(endpointsPath, h.methodNotAllowed("GET, POST"))
 	h.mux.HandleFunc(endpointPath, h.methodNotAllowed("GET, PATCH, DELETE"))
 	h.mux.HandleFunc(endpointTestPath, h.methodNotAllowed("POST"))
@@ -180,6 +216,10 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc(operationsOverviewPath, h.methodNotAllowed("GET"))
 	h.mux.HandleFunc(operationsEndpointsPath, h.methodNotAllowed("GET"))
 	h.mux.HandleFunc(auditLogsPath, h.methodNotAllowed("GET"))
+	h.mux.HandleFunc(membersPath, h.methodNotAllowed("GET"))
+	h.mux.HandleFunc(memberPath, h.methodNotAllowed("PATCH, DELETE"))
+	h.mux.HandleFunc(invitationsPath, h.methodNotAllowed("POST"))
+	h.mux.HandleFunc(acceptInvitationURL, h.methodNotAllowed("POST"))
 	h.mux.HandleFunc(eventsPath, h.methodNotAllowed("GET, POST"))
 	h.mux.HandleFunc(eventPath, h.methodNotAllowed("GET"))
 	h.mux.HandleFunc(deliveriesPath, h.methodNotAllowed("GET"))
@@ -244,7 +284,7 @@ func (h *Handler) listEndpoints(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, r, appErr)
 		return
 	}
-	result, err := h.service.ListEndpointsPage(r.Context(), identity.OrganizationID, cursor, pageSize, cursorKey(r))
+	result, err := h.service.ListEndpointsPage(r.Context(), identity.OrganizationID, cursor, pageSize, h.cursorKey(r))
 	if err != nil {
 		h.writeError(w, r, err)
 		return
@@ -354,7 +394,7 @@ func (h *Handler) listSubscriptions(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, r, appErr)
 		return
 	}
-	result, err := h.service.ListSubscriptionsPage(r.Context(), identity.OrganizationID, r.PathValue("endpoint_id"), cursor, pageSize, cursorKey(r))
+	result, err := h.service.ListSubscriptionsPage(r.Context(), identity.OrganizationID, r.PathValue("endpoint_id"), cursor, pageSize, h.cursorKey(r))
 	if err != nil {
 		h.writeError(w, r, err)
 		return
@@ -449,7 +489,7 @@ func (h *Handler) listOrganizationSubscriptions(w http.ResponseWriter, r *http.R
 		h.writeError(w, r, appErr)
 		return
 	}
-	result, err := h.service.ListOrganizationSubscriptionsPage(r.Context(), identity.OrganizationID, cursor, pageSize, cursorKey(r))
+	result, err := h.service.ListOrganizationSubscriptionsPage(r.Context(), identity.OrganizationID, cursor, pageSize, h.cursorKey(r))
 	if err != nil {
 		h.writeError(w, r, err)
 		return
@@ -523,7 +563,88 @@ func (h *Handler) unknownRoute(w http.ResponseWriter, r *http.Request) {
 	h.writeError(w, r, notFound())
 }
 
+func (h *Handler) hasAnySessionCookie(r *http.Request) bool {
+	if h.sessionAuth != nil {
+		_, present, _ := h.sessionAuth.extractSessionCookie(r)
+		return present
+	}
+	for _, c := range r.Cookies() {
+		if (c.Name == prodSessionCookieName || c.Name == devSessionCookieName) && c.Value != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *Handler) authenticateHumanOnly(w http.ResponseWriter, r *http.Request, requireOrg bool) (AuthenticatedHuman, bool) {
+	if strings.TrimSpace(r.Header.Get("Authorization")) != "" {
+		if h.hasAnySessionCookie(r) {
+			h.writeError(w, r, unauthorized("ambiguous_credentials", "do not send both Authorization header and session cookie"))
+			return AuthenticatedHuman{}, false
+		}
+		h.writeError(w, r, forbidden("session_required", "this endpoint requires an authenticated human session"))
+		return AuthenticatedHuman{}, false
+	}
+	if h.limiter != nil {
+		if allowed, retryAfter := h.limiter.AllowPreAuth(r); !allowed {
+			h.writeError(w, r, tooManyRequests(retryAfter))
+			return AuthenticatedHuman{}, false
+		}
+	}
+	pathOrg := r.PathValue("organization_id")
+	auth, httpErr := h.sessionAuth.AuthenticateSession(r.Context(), r, h.trustedProxies, pathOrg, requireOrg)
+	if httpErr != nil {
+		if httpErr.Status == http.StatusNotFound && pathOrg != "" && canonicalUUID(pathOrg) {
+			h.logSecurityEvent(r, "security.cross_tenant_probe", http.StatusNotFound, "not_found", nil)
+		}
+		h.writeError(w, r, httpErr)
+		return AuthenticatedHuman{}, false
+	}
+	if auth.Identity.OrganizationID != "" && h.limiter != nil {
+		if allowed, retryAfter := h.limiter.AllowOrganization(auth.Identity.OrganizationID, false); !allowed {
+			h.writeError(w, r, tooManyRequests(retryAfter))
+			return AuthenticatedHuman{}, false
+		}
+	}
+	setAuthIdentity(r.Context(), auth.Identity)
+	w.Header().Set("Cache-Control", "no-store")
+	return auth, true
+}
+
 func (h *Handler) authenticate(w http.ResponseWriter, r *http.Request) (Identity, apikey.Set, bool) {
+	hasAuth := strings.TrimSpace(r.Header.Get("Authorization")) != ""
+	hasCookie := h.hasAnySessionCookie(r)
+	if hasAuth && hasCookie {
+		h.writeError(w, r, unauthorized("ambiguous_credentials", "do not send both Authorization header and session cookie"))
+		return Identity{}, apikey.Set{}, false
+	}
+	if hasCookie {
+		if h.limiter != nil {
+			if allowed, retryAfter := h.limiter.AllowPreAuth(r); !allowed {
+				h.writeError(w, r, tooManyRequests(retryAfter))
+				return Identity{}, apikey.Set{}, false
+			}
+		}
+		pathOrg := r.PathValue("organization_id")
+		auth, httpErr := h.sessionAuth.AuthenticateSession(r.Context(), r, h.trustedProxies, pathOrg, pathOrg == "")
+		if httpErr != nil {
+			if httpErr.Status == http.StatusNotFound && pathOrg != "" && canonicalUUID(pathOrg) {
+				h.logSecurityEvent(r, "security.cross_tenant_probe", http.StatusNotFound, "not_found", nil)
+			}
+			h.writeError(w, r, httpErr)
+			return Identity{}, apikey.Set{}, false
+		}
+		if h.limiter != nil {
+			if allowed, retryAfter := h.limiter.AllowOrganization(auth.Identity.OrganizationID, false); !allowed {
+				h.writeError(w, r, tooManyRequests(retryAfter))
+				return Identity{}, apikey.Set{}, false
+			}
+		}
+		setAuthIdentity(r.Context(), auth.Identity)
+		w.Header().Set("Cache-Control", "no-store")
+		return auth.Identity, auth.Scopes, true
+	}
+
 	if h.limiter != nil {
 		if allowed, retryAfter := h.limiter.AllowPreAuth(r); !allowed {
 			h.writeError(w, r, tooManyRequests(retryAfter))

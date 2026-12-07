@@ -160,11 +160,15 @@ func (h *Handler) logSecurityEvent(r *http.Request, eventName string, status int
 		args = append(args, "client_ip", ip)
 	}
 	if identity != nil {
+		args = append(args, "actor_type", identity.EffectiveActorType())
 		if identity.OrganizationID != "" {
 			args = append(args, "organization_id", identity.OrganizationID)
 		}
 		if identity.APIKeyID != "" {
 			args = append(args, "api_key_id", identity.APIKeyID)
+		}
+		if identity.UserID != "" {
+			args = append(args, "user_id", identity.UserID)
 		}
 	}
 	args = append(args, extra...)

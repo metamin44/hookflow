@@ -17,47 +17,53 @@ var ErrNotFound = errors.New("api key not found")
 // contains a raw token; SecretHash is Argon2id verifier material that must not
 // cross operator-facing boundaries. Use Metadata for operator output.
 type Record struct {
-	ID             string
-	OrganizationID string
-	Name           string
-	KeyPrefix      string
-	SecretHash     string
-	HashAlgorithm  string
-	Scopes         []string
-	LastUsedAt     *time.Time
-	ExpiresAt      *time.Time
-	RevokedAt      *time.Time
-	CreatedAt      time.Time
+	ID              string
+	OrganizationID  string
+	Name            string
+	KeyPrefix       string
+	SecretHash      string
+	HashAlgorithm   string
+	Scopes          []string
+	LastUsedAt      *time.Time
+	ExpiresAt       *time.Time
+	RevokedAt       *time.Time
+	CreatedByUserID *string
+	RevokedByUserID *string
+	CreatedAt       time.Time
 }
 
 // Metadata is the operator-facing view of an API key. It intentionally does
 // not embed Record and has no field for the raw token, salt, or PHC verifier.
 type Metadata struct {
-	ID             string
-	OrganizationID string
-	Name           string
-	KeyPrefix      string
-	HashAlgorithm  string
-	Scopes         []string
-	LastUsedAt     *time.Time
-	ExpiresAt      *time.Time
-	RevokedAt      *time.Time
-	CreatedAt      time.Time
+	ID              string
+	OrganizationID  string
+	Name            string
+	KeyPrefix       string
+	HashAlgorithm   string
+	Scopes          []string
+	LastUsedAt      *time.Time
+	ExpiresAt       *time.Time
+	RevokedAt       *time.Time
+	CreatedByUserID *string
+	RevokedByUserID *string
+	CreatedAt       time.Time
 }
 
 // Metadata copies the non-secret fields of a stored record.
 func (r Record) Metadata() Metadata {
 	return Metadata{
-		ID:             r.ID,
-		OrganizationID: r.OrganizationID,
-		Name:           r.Name,
-		KeyPrefix:      r.KeyPrefix,
-		HashAlgorithm:  r.HashAlgorithm,
-		Scopes:         r.Scopes,
-		LastUsedAt:     r.LastUsedAt,
-		ExpiresAt:      r.ExpiresAt,
-		RevokedAt:      r.RevokedAt,
-		CreatedAt:      r.CreatedAt,
+		ID:              r.ID,
+		OrganizationID:  r.OrganizationID,
+		Name:            r.Name,
+		KeyPrefix:       r.KeyPrefix,
+		HashAlgorithm:   r.HashAlgorithm,
+		Scopes:          r.Scopes,
+		LastUsedAt:      r.LastUsedAt,
+		ExpiresAt:       r.ExpiresAt,
+		RevokedAt:       r.RevokedAt,
+		CreatedByUserID: r.CreatedByUserID,
+		RevokedByUserID: r.RevokedByUserID,
+		CreatedAt:       r.CreatedAt,
 	}
 }
 
@@ -106,13 +112,13 @@ func TouchLastUsed(ctx context.Context, exec Execer, organizationID, keyID strin
 // verifier and must only feed Record or AuthRecord.
 const selectColumns = `k.id::text, k.organization_id::text, k.name, k.key_prefix,
 	k.secret_hash, k.hash_algorithm, k.scopes, k.last_used_at, k.expires_at,
-	k.revoked_at, k.created_at`
+	k.revoked_at, k.created_by_user_id::text, k.revoked_by_user_id::text, k.created_at`
 
 // metadataColumns is the operator-facing projection. It must never include
 // k.secret_hash (or any other authentication material).
 const metadataColumns = `k.id::text, k.organization_id::text, k.name, k.key_prefix,
 	k.hash_algorithm, k.scopes, k.last_used_at, k.expires_at,
-	k.revoked_at, k.created_at`
+	k.revoked_at, k.created_by_user_id::text, k.revoked_by_user_id::text, k.created_at`
 
 // FindForAuth looks up the live-or-revoked row by prefix. Revoked and expired
 // rows are deliberately returned so the caller still performs one verifier
@@ -126,7 +132,8 @@ func FindForAuth(ctx context.Context, q Querier, prefix string) (AuthRecord, err
 	err := q.QueryRow(ctx, query, prefix).Scan(
 		&record.ID, &record.OrganizationID, &record.Name, &record.KeyPrefix,
 		&record.SecretHash, &record.HashAlgorithm, &record.Scopes,
-		&record.LastUsedAt, &record.ExpiresAt, &record.RevokedAt, &record.CreatedAt,
+		&record.LastUsedAt, &record.ExpiresAt, &record.RevokedAt,
+		&record.CreatedByUserID, &record.RevokedByUserID, &record.CreatedAt,
 		&record.OrganizationStatus,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -142,14 +149,15 @@ func FindForAuth(ctx context.Context, q Querier, prefix string) (AuthRecord, err
 // the database-generated created_at value.
 func Insert(ctx context.Context, q Querier, record Record) (time.Time, error) {
 	const statement = `INSERT INTO api_keys
-		(id, organization_id, name, key_prefix, secret_hash, hash_algorithm, scopes, expires_at)
-		VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8)
+		(id, organization_id, name, key_prefix, secret_hash, hash_algorithm, scopes, expires_at, created_by_user_id)
+		VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8, $9::uuid)
 		RETURNING id, created_at`
 	var inserted string
 	var createdAt time.Time
 	if err := q.QueryRow(ctx, statement,
 		record.ID, record.OrganizationID, record.Name, record.KeyPrefix,
 		record.SecretHash, record.HashAlgorithm, record.Scopes, record.ExpiresAt,
+		record.CreatedByUserID,
 	).Scan(&inserted, &createdAt); err != nil {
 		return time.Time{}, fmt.Errorf("insert api key: %w", err)
 	}
@@ -175,7 +183,8 @@ func List(ctx context.Context, q Querier, organizationID string) ([]Metadata, er
 		if err := rows.Scan(
 			&record.ID, &record.OrganizationID, &record.Name, &record.KeyPrefix,
 			&record.HashAlgorithm, &record.Scopes,
-			&record.LastUsedAt, &record.ExpiresAt, &record.RevokedAt, &record.CreatedAt,
+			&record.LastUsedAt, &record.ExpiresAt, &record.RevokedAt,
+			&record.CreatedByUserID, &record.RevokedByUserID, &record.CreatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan api key: %w", err)
 		}
@@ -187,18 +196,24 @@ func List(ctx context.Context, q Querier, organizationID string) ([]Metadata, er
 	return records, nil
 }
 
-// Revoke marks a live key revoked. It returns the updated row as metadata; the
-// boolean is false when the key was already revoked (no mutation happened).
+// Revoke marks a live key revoked without setting a human revoker ID.
 func Revoke(ctx context.Context, q Querier, organizationID, keyID string) (Metadata, bool, error) {
+	return RevokeByUser(ctx, q, organizationID, keyID, nil)
+}
+
+// RevokeByUser marks a live key revoked, recording optional human
+// revokedByUserID only on the initial transition from unrevoked to revoked.
+func RevokeByUser(ctx context.Context, q Querier, organizationID, keyID string, revokedByUserID *string) (Metadata, bool, error) {
 	const statement = `UPDATE api_keys k
-		SET revoked_at = now(), updated_at = now()
+		SET revoked_at = now(), revoked_by_user_id = $3::uuid, updated_at = now()
 		WHERE organization_id = $1::uuid AND id = $2::uuid AND revoked_at IS NULL
 		RETURNING ` + metadataColumns
 	var record Metadata
-	err := q.QueryRow(ctx, statement, organizationID, keyID).Scan(
+	err := q.QueryRow(ctx, statement, organizationID, keyID, revokedByUserID).Scan(
 		&record.ID, &record.OrganizationID, &record.Name, &record.KeyPrefix,
 		&record.HashAlgorithm, &record.Scopes,
-		&record.LastUsedAt, &record.ExpiresAt, &record.RevokedAt, &record.CreatedAt,
+		&record.LastUsedAt, &record.ExpiresAt, &record.RevokedAt,
+		&record.CreatedByUserID, &record.RevokedByUserID, &record.CreatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		existing, getErr := get(ctx, q, organizationID, keyID)
@@ -273,7 +288,8 @@ func ListPage(ctx context.Context, q Querier, organizationID, statusFilter strin
 		if err := rows.Scan(
 			&record.ID, &record.OrganizationID, &record.Name, &record.KeyPrefix,
 			&record.HashAlgorithm, &record.Scopes,
-			&record.LastUsedAt, &record.ExpiresAt, &record.RevokedAt, &record.CreatedAt,
+			&record.LastUsedAt, &record.ExpiresAt, &record.RevokedAt,
+			&record.CreatedByUserID, &record.RevokedByUserID, &record.CreatedAt,
 		); err != nil {
 			return nil, false, fmt.Errorf("scan api key: %w", err)
 		}
@@ -297,7 +313,8 @@ func get(ctx context.Context, q Querier, organizationID, keyID string) (Metadata
 	err := q.QueryRow(ctx, query, organizationID, keyID).Scan(
 		&record.ID, &record.OrganizationID, &record.Name, &record.KeyPrefix,
 		&record.HashAlgorithm, &record.Scopes,
-		&record.LastUsedAt, &record.ExpiresAt, &record.RevokedAt, &record.CreatedAt,
+		&record.LastUsedAt, &record.ExpiresAt, &record.RevokedAt,
+		&record.CreatedByUserID, &record.RevokedByUserID, &record.CreatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Metadata{}, ErrNotFound

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/metamin44/hookflow/internal/app/accesskeys"
 	"github.com/metamin44/hookflow/internal/modules/apikey"
 	"github.com/metamin44/hookflow/internal/modules/audit"
@@ -60,16 +62,18 @@ type CreateAPIKeyInput struct {
 }
 
 type apiKeyResponse struct {
-	ID             string     `json:"id"`
-	OrganizationID string     `json:"organization_id"`
-	Name           string     `json:"name"`
-	KeyPrefix      string     `json:"key_prefix"`
-	HashAlgorithm  string     `json:"hash_algorithm"`
-	Scopes         []string   `json:"scopes"`
-	LastUsedAt     *time.Time `json:"last_used_at"`
-	ExpiresAt      *time.Time `json:"expires_at"`
-	RevokedAt      *time.Time `json:"revoked_at"`
-	CreatedAt      time.Time  `json:"created_at"`
+	ID              string     `json:"id"`
+	OrganizationID  string     `json:"organization_id"`
+	Name            string     `json:"name"`
+	KeyPrefix       string     `json:"key_prefix"`
+	HashAlgorithm   string     `json:"hash_algorithm"`
+	Scopes          []string   `json:"scopes"`
+	LastUsedAt      *time.Time `json:"last_used_at"`
+	ExpiresAt       *time.Time `json:"expires_at"`
+	RevokedAt       *time.Time `json:"revoked_at"`
+	CreatedByUserID *string    `json:"created_by_user_id"`
+	RevokedByUserID *string    `json:"revoked_by_user_id"`
+	CreatedAt       time.Time  `json:"created_at"`
 }
 
 type createAPIKeyResponse struct {
@@ -88,16 +92,18 @@ func apiKeyResponseOf(m apikey.Metadata) apiKeyResponse {
 		scopes = []string{}
 	}
 	return apiKeyResponse{
-		ID:             m.ID,
-		OrganizationID: m.OrganizationID,
-		Name:           m.Name,
-		KeyPrefix:      m.KeyPrefix,
-		HashAlgorithm:  m.HashAlgorithm,
-		Scopes:         scopes,
-		LastUsedAt:     m.LastUsedAt,
-		ExpiresAt:      m.ExpiresAt,
-		RevokedAt:      m.RevokedAt,
-		CreatedAt:      m.CreatedAt.UTC(),
+		ID:              m.ID,
+		OrganizationID:  m.OrganizationID,
+		Name:            m.Name,
+		KeyPrefix:       m.KeyPrefix,
+		HashAlgorithm:   m.HashAlgorithm,
+		Scopes:          scopes,
+		LastUsedAt:      m.LastUsedAt,
+		ExpiresAt:       m.ExpiresAt,
+		RevokedAt:       m.RevokedAt,
+		CreatedByUserID: m.CreatedByUserID,
+		RevokedByUserID: m.RevokedByUserID,
+		CreatedAt:       m.CreatedAt.UTC(),
 	}
 }
 
@@ -180,22 +186,60 @@ func (s *Service) GetAPIKey(ctx context.Context, organizationID, keyID string) (
 	return record, nil
 }
 
-// CreateAPIKey mints a tenant API key within callerScopes, enforcing the
-// active key ceiling and recording actor-attributed audit metadata.
+// CreateAPIKey mints a tenant API key within callerScopes (or role key ceiling
+// for human sessions), enforcing the active key ceiling and recording actor attribution.
 func (s *Service) CreateAPIKey(ctx context.Context, identity Identity, callerScopes apikey.Set, meta RequestMeta, input CreateAPIKeyInput) (string, apikey.Metadata, error) {
 	svc, err := s.apiKeysService()
 	if err != nil {
 		return "", apikey.Metadata{}, err
 	}
-	actorID := identity.APIKeyID
-	rawToken, record, err := svc.CreateWithOptions(ctx, identity.OrganizationID, input.Name, input.Scopes, input.ExpiresAt, accesskeys.CreateOptions{
-		Actor: accesskeys.AuditActor{
-			ActorType: audit.ActorAPIKey,
-			ActorID:   &actorID,
+	var (
+		actor         accesskeys.AuditActor
+		createdByUser *string
+		maxScopes     = callerScopes
+		authorizeInTx func(context.Context, pgx.Tx) error
+	)
+	if identity.EffectiveActorType() == audit.ActorUser {
+		uid := identity.UserID
+		actor = accesskeys.AuditActor{
+			ActorType: audit.ActorUser,
+			ActorID:   &uid,
 			IP:        meta.IP,
 			UserAgent: meta.UserAgent,
-		},
-		CallerScopes:          &callerScopes,
+		}
+		createdByUser = &uid
+		_, roleKeyCeiling, _ := RolePolicy(identity.Role)
+		maxScopes = roleKeyCeiling
+		authorizeInTx = func(txCtx context.Context, tx pgx.Tx) error {
+			requested, parseErr := apikey.ParseStrict(input.Scopes)
+			if parseErr != nil {
+				return mapAPIKeyError(parseErr)
+			}
+			_, err := s.authorizeHumanInTx(txCtx, tx, identity, func(liveRouteScopes, liveMaxKeyScopes apikey.Set, _ HumanPermissions) *HTTPError {
+				if !liveRouteScopes.AllowsAPIKeysWrite() {
+					return insufficientScope()
+				}
+				if !requested.IsSubsetOf(liveMaxKeyScopes) {
+					return forbidden("insufficient_scope", "requested scopes exceed caller permissions")
+				}
+				return nil
+			})
+			return err
+		}
+	} else {
+		kid := identity.APIKeyID
+		actor = accesskeys.AuditActor{
+			ActorType: audit.ActorAPIKey,
+			ActorID:   &kid,
+			IP:        meta.IP,
+			UserAgent: meta.UserAgent,
+		}
+	}
+	rawToken, record, err := svc.CreateWithOptions(ctx, identity.OrganizationID, input.Name, input.Scopes, input.ExpiresAt, accesskeys.CreateOptions{
+		Actor:                 actor,
+		CreatedByUserID:       createdByUser,
+		CallerScopes:          &maxScopes,
+		AuthorizeInTx:         authorizeInTx,
 		EnforceActiveCap:      true,
 		RequireExplicitScopes: true,
 		ValidateFutureExpiry:  true,
@@ -206,7 +250,8 @@ func (s *Service) CreateAPIKey(ctx context.Context, identity Identity, callerSco
 	return rawToken, record, nil
 }
 
-// RevokeAPIKey idempotently revokes keyID while blocking self-revocation.
+// RevokeAPIKey idempotently revokes keyID, recording human revoker attribution
+// only for human actors while preserving API-key self-revocation blocking.
 func (s *Service) RevokeAPIKey(ctx context.Context, identity Identity, meta RequestMeta, keyID string) (apikey.Metadata, error) {
 	if !canonicalUUID(keyID) {
 		return apikey.Metadata{}, notFound()
@@ -215,12 +260,39 @@ func (s *Service) RevokeAPIKey(ctx context.Context, identity Identity, meta Requ
 	if err != nil {
 		return apikey.Metadata{}, err
 	}
-	actorID := identity.APIKeyID
-	record, _, err := svc.RevokeWithActor(ctx, identity.OrganizationID, keyID, accesskeys.AuditActor{
-		ActorType: audit.ActorAPIKey,
-		ActorID:   &actorID,
-		IP:        meta.IP,
-		UserAgent: meta.UserAgent,
+	var (
+		actor         accesskeys.AuditActor
+		authorizeInTx func(context.Context, pgx.Tx) error
+	)
+	if identity.EffectiveActorType() == audit.ActorUser {
+		uid := identity.UserID
+		actor = accesskeys.AuditActor{
+			ActorType: audit.ActorUser,
+			ActorID:   &uid,
+			IP:        meta.IP,
+			UserAgent: meta.UserAgent,
+		}
+		authorizeInTx = func(txCtx context.Context, tx pgx.Tx) error {
+			_, err := s.authorizeHumanInTx(txCtx, tx, identity, func(liveRouteScopes, _ apikey.Set, _ HumanPermissions) *HTTPError {
+				if !liveRouteScopes.AllowsAPIKeysWrite() {
+					return insufficientScope()
+				}
+				return nil
+			})
+			return err
+		}
+	} else {
+		kid := identity.APIKeyID
+		actor = accesskeys.AuditActor{
+			ActorType: audit.ActorAPIKey,
+			ActorID:   &kid,
+			IP:        meta.IP,
+			UserAgent: meta.UserAgent,
+		}
+	}
+	record, _, err := svc.RevokeWithOptions(ctx, identity.OrganizationID, keyID, accesskeys.RevokeOptions{
+		Actor:         actor,
+		AuthorizeInTx: authorizeInTx,
 	})
 	if err != nil {
 		return apikey.Metadata{}, mapAPIKeyError(err)
@@ -242,7 +314,7 @@ func (h *Handler) listAPIKeys(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, r, appErr)
 		return
 	}
-	result, err := h.service.ListAPIKeys(r.Context(), identity.OrganizationID, query, cursorKey(r))
+	result, err := h.service.ListAPIKeys(r.Context(), identity.OrganizationID, query, h.cursorKey(r))
 	if err != nil {
 		h.writeError(w, r, err)
 		return
@@ -425,6 +497,10 @@ func decodeScopesField(raw json.RawMessage) ([]string, *HTTPError) {
 }
 
 func mapAPIKeyError(err error) error {
+	var httpErr *HTTPError
+	if errors.As(err, &httpErr) {
+		return httpErr
+	}
 	switch {
 	case errors.Is(err, accesskeys.ErrOrganizationNotFound),
 		errors.Is(err, accesskeys.ErrKeyNotFound):

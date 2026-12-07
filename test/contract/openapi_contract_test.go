@@ -101,6 +101,11 @@ func buildLiveRouter(t *testing.T, pingErr error) *http.ServeMux {
 	if err != nil {
 		t.Fatalf("management.NewHandler: %v", err)
 	}
+	sa, err := management.NewSessionAuthenticator(stubDB{}, management.SessionConfig{}, nil)
+	if err != nil {
+		t.Fatalf("management.NewSessionAuthenticator: %v", err)
+	}
+	mgmt.SetSessionAuthenticator(sa)
 	mux := http.NewServeMux()
 	mux.Handle("/", platformhttp.NewHandler(stubPinger{err: pingErr}, logger))
 	mgmt.Register(mux)
@@ -143,7 +148,7 @@ func TestOpenAPIStructureRefsAndLiveRouterParity(t *testing.T) {
 		t.Fatalf("unexpected info.title = %v", doc.Info["title"])
 	}
 
-	// Verify BearerAuth security scheme exists.
+	// Verify BearerAuth and CookieAuth security schemes exist.
 	secSchemes, ok := doc.Components["securitySchemes"]
 	if !ok {
 		t.Fatal("missing components.securitySchemes")
@@ -151,6 +156,10 @@ func TestOpenAPIStructureRefsAndLiveRouterParity(t *testing.T) {
 	bearer, ok := secSchemes["BearerAuth"].(map[string]any)
 	if !ok || bearer["type"] != "http" || bearer["scheme"] != "bearer" {
 		t.Fatalf("invalid BearerAuth security scheme: %#v", secSchemes["BearerAuth"])
+	}
+	cookieSec, ok := secSchemes["CookieAuth"].(map[string]any)
+	if !ok || cookieSec["type"] != "apiKey" || cookieSec["in"] != "cookie" || cookieSec["name"] != "__Host-hookflow_session" {
+		t.Fatalf("invalid CookieAuth security scheme: %#v", secSchemes["CookieAuth"])
 	}
 
 	// Verify every $ref in the entire OpenAPI document resolves cleanly.
@@ -164,6 +173,14 @@ func TestOpenAPIStructureRefsAndLiveRouterParity(t *testing.T) {
 	expectedPaths := map[string]bool{
 		"/health/live":                                  true,
 		"/health/ready":                                 true,
+		"/v1/auth/login":                                true,
+		"/v1/auth/logout":                               true,
+		"/v1/auth/logout-all":                           true,
+		"/v1/auth/me":                                   true,
+		"/v1/auth/sessions/current/organization":        true,
+		"/v1/auth/sessions":                             true,
+		"/v1/auth/sessions/{session_id}":                true,
+		"/v1/auth/password":                             true,
 		"/v1/events":                                    true,
 		"/v1/events/{event_id}":                         true,
 		"/v1/deliveries":                                true,
@@ -171,6 +188,7 @@ func TestOpenAPIStructureRefsAndLiveRouterParity(t *testing.T) {
 		"/v1/deliveries/{delivery_id}/attempts":         true,
 		"/v1/deliveries/{delivery_id}/retry":            true,
 		"/v1/deliveries/retry":                          true,
+		"/v1/invitations/accept":                        true,
 		"/v1/organizations/{organization_id}/endpoints": true,
 		"/v1/organizations/{organization_id}/endpoints/{endpoint_id}":                                 true,
 		"/v1/organizations/{organization_id}/endpoints/{endpoint_id}/test":                            true,
@@ -184,6 +202,9 @@ func TestOpenAPIStructureRefsAndLiveRouterParity(t *testing.T) {
 		"/v1/organizations/{organization_id}/operations/overview":                                     true,
 		"/v1/organizations/{organization_id}/operations/endpoints":                                    true,
 		"/v1/organizations/{organization_id}/audit-logs":                                              true,
+		"/v1/organizations/{organization_id}/members":                                                 true,
+		"/v1/organizations/{organization_id}/members/{member_id}":                                     true,
+		"/v1/organizations/{organization_id}/invitations":                                             true,
 	}
 
 	if len(doc.Paths) != len(expectedPaths) {
@@ -215,18 +236,33 @@ func TestOpenAPIStructureRefsAndLiveRouterParity(t *testing.T) {
 			}
 			verifyOperationMetadata(t, upper, pathTemplate, opMap)
 
-			// Probe live router for every declared /v1/ operation (unauthenticated -> 401, NOT 404 or 405).
+			// Probe live router for every declared /v1/ operation without credentials.
 			concretePath := concretizePath(pathTemplate)
 			if strings.HasPrefix(pathTemplate, "/v1/") {
 				req := httptest.NewRequest(upper, concretePath, nil)
 				rec := httptest.NewRecorder()
 				router.ServeHTTP(rec, req)
-				if rec.Code != http.StatusUnauthorized {
-					t.Fatalf("live router %s %s returned %d without auth, want 401 (body=%s)",
-						upper, concretePath, rec.Code, rec.Body.String())
-				}
-				if rec.Header().Get("WWW-Authenticate") != "Bearer" {
-					t.Fatalf("live router %s %s missing WWW-Authenticate: Bearer", upper, concretePath)
+				switch {
+				case pathTemplate == "/v1/auth/login":
+					if rec.Code != http.StatusBadRequest {
+						t.Fatalf("live router %s %s returned %d on empty login body, want 400", upper, concretePath, rec.Code)
+					}
+				case hasSecurityScheme(opMap, "BearerAuth"):
+					if rec.Code != http.StatusUnauthorized {
+						t.Fatalf("live router %s %s returned %d without auth, want 401 (body=%s)",
+							upper, concretePath, rec.Code, rec.Body.String())
+					}
+					if rec.Header().Get("WWW-Authenticate") != "Bearer" {
+						t.Fatalf("live router %s %s missing WWW-Authenticate: Bearer", upper, concretePath)
+					}
+				default:
+					if rec.Code != http.StatusUnauthorized {
+						t.Fatalf("live router %s %s returned %d without session cookie, want 401 (body=%s)",
+							upper, concretePath, rec.Code, rec.Body.String())
+					}
+					if wwwAuth := rec.Header().Get("WWW-Authenticate"); wwwAuth != "" {
+						t.Fatalf("live router session-only %s %s emitted unexpected WWW-Authenticate=%q", upper, concretePath, wwwAuth)
+					}
 				}
 				if !strings.HasPrefix(rec.Header().Get("Content-Type"), "application/problem+json") {
 					t.Fatalf("live router %s %s content-type = %q, want application/problem+json",
@@ -253,8 +289,8 @@ func TestOpenAPIStructureRefsAndLiveRouterParity(t *testing.T) {
 		}
 	}
 
-	if totalOps != 31 {
-		t.Fatalf("total OpenAPI HTTP operations = %d, want 31", totalOps)
+	if totalOps != 44 {
+		t.Fatalf("total OpenAPI HTTP operations = %d, want 44", totalOps)
 	}
 
 	// Verify outbound webhook documentation headers match server constants.
@@ -269,8 +305,112 @@ func TestOpenAPIStructureRefsAndLiveRouterParity(t *testing.T) {
 	// Verify Phase 16D product APIs specification parity.
 	verifyPhase16DProductAPIsSpec(t, doc)
 
+	// Verify Phase 16E human identity, RBAC, and API-key attribution parity.
+	verifyPhase16EHumanIdentitySpec(t, doc)
+
 	// Verify Go domain struct JSON tags match OpenAPI schema properties (zero drift).
 	verifySchemaFieldParity(t, doc.Components["schemas"])
+}
+
+func verifyPhase16EHumanIdentitySpec(t *testing.T, doc openAPIDoc) {
+	t.Helper()
+	ingestOp := doc.Paths["/v1/events"]["post"].(map[string]any)
+	if !hasSecurityScheme(ingestOp, "BearerAuth") || hasSecurityScheme(ingestOp, "CookieAuth") {
+		t.Fatalf("POST /v1/events security = %v, must be BearerAuth only", ingestOp["security"])
+	}
+	for _, humanOnly := range []string{
+		"/v1/auth/me",
+		"/v1/organizations/{organization_id}/members",
+		"/v1/organizations/{organization_id}/invitations",
+		"/v1/invitations/accept",
+	} {
+		for _, op := range doc.Paths[humanOnly] {
+			opMap, ok := op.(map[string]any)
+			if !ok {
+				continue
+			}
+			if !hasSecurityScheme(opMap, "CookieAuth") || hasSecurityScheme(opMap, "BearerAuth") {
+				t.Fatalf("%s security = %v, must be CookieAuth only", humanOnly, opMap["security"])
+			}
+		}
+	}
+
+	// Verify F-10 parity across all CookieAuth-only (session-only) operations:
+	// - No API-key Unauthorized (WWW-Authenticate: Bearer) or ForbiddenScope reuse.
+	// - Resolved 401 declares no WWW-Authenticate header.
+	// - Rate-limited session routes document 429 TooManyRequests.
+	sessionOnlyCount := 0
+	for pathTemplate, pathItem := range doc.Paths {
+		for _, method := range []string{"get", "post", "put", "patch", "delete"} {
+			rawOp, ok := pathItem[method]
+			if !ok {
+				continue
+			}
+			opMap, ok := rawOp.(map[string]any)
+			if !ok || !hasSecurityScheme(opMap, "CookieAuth") || hasSecurityScheme(opMap, "BearerAuth") {
+				continue
+			}
+			sessionOnlyCount++
+			responses := opMap["responses"].(map[string]any)
+			r401, ok := responses["401"].(map[string]any)
+			if !ok {
+				t.Fatalf("session-only %s %s missing 401 response", strings.ToUpper(method), pathTemplate)
+			}
+			if ref, _ := r401["$ref"].(string); ref == "#/components/responses/Unauthorized" {
+				t.Fatalf("session-only %s %s must not reuse Bearer Unauthorized response", strings.ToUpper(method), pathTemplate)
+			} else if ref != "" {
+				respName := strings.TrimPrefix(ref, "#/components/responses/")
+				resolved := doc.Components["responses"][respName].(map[string]any)
+				if headers, _ := resolved["headers"].(map[string]any); headers["WWW-Authenticate"] != nil {
+					t.Fatalf("session-only %s %s 401 response must not declare WWW-Authenticate", strings.ToUpper(method), pathTemplate)
+				}
+			}
+			if r403, ok := responses["403"].(map[string]any); ok {
+				if ref, _ := r403["$ref"].(string); ref == "#/components/responses/ForbiddenScope" {
+					t.Fatalf("session-only %s %s must not reuse API-key ForbiddenScope response", strings.ToUpper(method), pathTemplate)
+				}
+			} else {
+				t.Fatalf("session-only %s %s missing 403 response", strings.ToUpper(method), pathTemplate)
+			}
+			if _, has429 := responses["429"]; !has429 {
+				t.Fatalf("session-only %s %s missing 429 TooManyRequests response", strings.ToUpper(method), pathTemplate)
+			}
+		}
+	}
+	if sessionOnlyCount != 12 {
+		t.Fatalf("session-only OpenAPI operation count = %d, want 12", sessionOnlyCount)
+	}
+
+	// POST /v1/organizations/{organization_id}/invitations must not advertise a dangling Location header.
+	createInvOp := doc.Paths["/v1/organizations/{organization_id}/invitations"]["post"].(map[string]any)
+	resp201 := createInvOp["responses"].(map[string]any)["201"].(map[string]any)
+	if headers, _ := resp201["headers"].(map[string]any); headers["Location"] != nil {
+		t.Fatalf("createOrganizationInvitation 201 response must not declare dangling Location header: %+v", headers)
+	}
+
+	apiKeySchema := doc.Components["schemas"]["APIKey"].(map[string]any)
+	props := apiKeySchema["properties"].(map[string]any)
+	if props["created_by_user_id"] == nil || props["revoked_by_user_id"] == nil {
+		t.Fatal("APIKey schema missing human attribution fields")
+	}
+	targetEnum := doc.Components["schemas"]["AuditTargetType"].(map[string]any)["enum"].([]any)
+	for _, want := range []string{"user", "organization_member", "session", "invitation"} {
+		if !slices.Contains(targetEnum, any(want)) {
+			t.Fatalf("AuditTargetType enum missing %q", want)
+		}
+	}
+}
+
+func hasSecurityScheme(op map[string]any, scheme string) bool {
+	sec, _ := op["security"].([]any)
+	for _, item := range sec {
+		if m, ok := item.(map[string]any); ok {
+			if _, exists := m[scheme]; exists {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func verifyPhase16DProductAPIsSpec(t *testing.T, doc openAPIDoc) {
@@ -420,39 +560,50 @@ func verifyOperationMetadata(t *testing.T, method, pathTemplate string, op map[s
 	if !ok || len(responses) == 0 {
 		t.Fatalf("%s %s missing responses", method, pathTemplate)
 	}
-	if strings.HasPrefix(pathTemplate, "/health/") {
+	if strings.HasPrefix(pathTemplate, "/health/") || pathTemplate == "/v1/auth/login" {
 		sec, ok := op["security"].([]any)
 		if !ok || len(sec) != 0 {
-			t.Fatalf("health route %s %s must declare security: []", method, pathTemplate)
+			t.Fatalf("unauthenticated route %s %s must declare security: []", method, pathTemplate)
 		}
 		return
 	}
 	sec, ok := op["security"].([]any)
 	if !ok || len(sec) == 0 {
-		t.Fatalf("authenticated route %s %s must declare BearerAuth security", method, pathTemplate)
+		t.Fatalf("authenticated route %s %s must declare security scheme", method, pathTemplate)
 	}
-	rawScopes, ok := op["x-required-scopes"].([]any)
-	if !ok || len(rawScopes) == 0 {
-		t.Fatalf("authenticated route %s %s missing x-required-scopes", method, pathTemplate)
+	if hasSecurityScheme(op, "BearerAuth") {
+		rawScopes, ok := op["x-required-scopes"].([]any)
+		if !ok || len(rawScopes) == 0 {
+			t.Fatalf("BearerAuth route %s %s missing x-required-scopes", method, pathTemplate)
+		}
+		knownScopes := map[string]bool{
+			apikey.ScopeEventsWrite:     true,
+			apikey.ScopeEndpointsRead:   true,
+			apikey.ScopeEndpointsWrite:  true,
+			apikey.ScopeSecretsRotate:   true,
+			apikey.ScopeBillingRead:     true,
+			apikey.ScopeBillingWrite:    true,
+			apikey.ScopeDeliveriesRead:  true,
+			apikey.ScopeDeliveriesRetry: true,
+			apikey.ScopeOperationsRead:  true,
+			apikey.ScopeAuditRead:       true,
+			apikey.ScopeAPIKeysRead:     true,
+			apikey.ScopeAPIKeysWrite:    true,
+		}
+		for _, s := range rawScopes {
+			name, _ := s.(string)
+			if !knownScopes[name] {
+				t.Fatalf("%s %s lists unrecognized scope %q", method, pathTemplate, name)
+			}
+		}
 	}
-	knownScopes := map[string]bool{
-		apikey.ScopeEventsWrite:     true,
-		apikey.ScopeEndpointsRead:   true,
-		apikey.ScopeEndpointsWrite:  true,
-		apikey.ScopeSecretsRotate:   true,
-		apikey.ScopeBillingRead:     true,
-		apikey.ScopeBillingWrite:    true,
-		apikey.ScopeDeliveriesRead:  true,
-		apikey.ScopeDeliveriesRetry: true,
-		apikey.ScopeOperationsRead:  true,
-		apikey.ScopeAuditRead:       true,
-		apikey.ScopeAPIKeysRead:     true,
-		apikey.ScopeAPIKeysWrite:    true,
-	}
-	for _, s := range rawScopes {
-		name, _ := s.(string)
-		if !knownScopes[name] {
-			t.Fatalf("%s %s lists unrecognized scope %q", method, pathTemplate, name)
+	if rawRoles, hasRoles := op["x-required-roles"].([]any); hasRoles {
+		knownRoles := map[string]bool{"owner": true, "admin": true, "member": true, "viewer": true}
+		for _, r := range rawRoles {
+			name, _ := r.(string)
+			if !knownRoles[name] {
+				t.Fatalf("%s %s lists unrecognized role %q", method, pathTemplate, name)
+			}
 		}
 	}
 }
@@ -615,6 +766,8 @@ func concretizePath(template string) string {
 		"{event_id}", sampleUUID,
 		"{delivery_id}", sampleUUID,
 		"{api_key_id}", sampleUUID,
+		"{session_id}", sampleUUID,
+		"{member_id}", sampleUUID,
 	)
 	return replacer.Replace(template)
 }

@@ -203,8 +203,8 @@ func TestCreateReturnsPersistedMetadataOnly(t *testing.T) {
 		t.Fatalf("Create() returned unexpected lifecycle fields: %+v", metadata)
 	}
 
-	if len(*insertArgs) != 8 {
-		t.Fatalf("Insert() args = %d, want 8", len(*insertArgs))
+	if len(*insertArgs) != 9 {
+		t.Fatalf("Insert() args = %d, want 9", len(*insertArgs))
 	}
 	verifier, ok := (*insertArgs)[4].(string)
 	if !ok || !strings.HasPrefix(verifier, "$argon2id$v=19$m=19456,t=2,p=1$") {
@@ -412,6 +412,6 @@ func apiKeyMetadataValues(record apikey.Metadata) []any {
 	return []any{
 		record.ID, record.OrganizationID, record.Name, record.KeyPrefix,
 		record.HashAlgorithm, record.Scopes, record.LastUsedAt,
-		record.ExpiresAt, record.RevokedAt, record.CreatedAt,
+		record.ExpiresAt, record.RevokedAt, record.CreatedByUserID, record.RevokedByUserID, record.CreatedAt,
 	}
 }

@@ -35,7 +35,7 @@ func TestMetadataShapeExcludesAuthenticationMaterial(t *testing.T) {
 	}
 	want := []string{
 		"ID", "OrganizationID", "Name", "KeyPrefix", "HashAlgorithm",
-		"Scopes", "LastUsedAt", "ExpiresAt", "RevokedAt", "CreatedAt",
+		"Scopes", "LastUsedAt", "ExpiresAt", "RevokedAt", "CreatedByUserID", "RevokedByUserID", "CreatedAt",
 	}
 	if typ.NumField() != len(want) {
 		t.Fatalf("Metadata has %d fields, want %d", typ.NumField(), len(want))
@@ -164,7 +164,10 @@ func TestRevokeReturnsMetadataWithoutVerifier(t *testing.T) {
 	if !strings.Contains(q.queries[0], "RETURNING") {
 		t.Fatal("Revoke() query lost its RETURNING projection")
 	}
-	assertArgs(t, q.args[0], "org-id", "key-id")
+	if len(q.args[0]) != 3 || q.args[0][2] != (*string)(nil) {
+		t.Fatalf("unexpected revoke args = %#v", q.args[0])
+	}
+	assertArgs(t, q.args[0][:2], "org-id", "key-id")
 }
 
 func TestRevokeNoOpAndMissingReturnMetadataOnly(t *testing.T) {
@@ -216,7 +219,7 @@ func TestFindForAuthStillRetrievesVerifier(t *testing.T) {
 	created := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
 	q := &testQuerier{rowResults: []pgx.Row{testRow{values: []any{
 		"key-id", "org-id", "ci", "abcd1234", secret, Algorithm(),
-		[]string{ScopeEventsWrite}, nil, nil, nil, created, "active",
+		[]string{ScopeEventsWrite}, nil, nil, nil, nil, nil, created, "active",
 	}}}}
 
 	got, err := FindForAuth(context.Background(), q, "abcd1234")
@@ -262,7 +265,7 @@ func TestInsertReturnsDatabaseCreatedAt(t *testing.T) {
 	if !strings.Contains(q.queries[0], "secret_hash") {
 		t.Fatal("Insert() no longer persists the verifier")
 	}
-	if len(q.args[0]) != 8 || q.args[0][4] != secret {
+	if len(q.args[0]) != 9 || q.args[0][4] != secret {
 		t.Fatalf("Insert() args = %v, want the verifier at position 4", q.args[0])
 	}
 }
@@ -271,7 +274,7 @@ func metadataValues(record Metadata) []any {
 	return []any{
 		record.ID, record.OrganizationID, record.Name, record.KeyPrefix,
 		record.HashAlgorithm, record.Scopes, record.LastUsedAt,
-		record.ExpiresAt, record.RevokedAt, record.CreatedAt,
+		record.ExpiresAt, record.RevokedAt, record.CreatedByUserID, record.RevokedByUserID, record.CreatedAt,
 	}
 }
 

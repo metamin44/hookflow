@@ -25,10 +25,12 @@ func IsActorType(value string) bool {
 	}
 }
 
-// IsTargetType reports whether value is an approved Phase 16B target type.
+// IsTargetType reports whether value is an approved target type.
 func IsTargetType(value string) bool {
 	switch value {
-	case TargetEndpoint, TargetSubscription, TargetOrganizationSubscription, TargetAPIKey, TargetDelivery:
+	case TargetEndpoint, TargetSubscription, TargetOrganizationSubscription,
+		TargetAPIKey, TargetDelivery,
+		TargetUser, TargetOrganizationMember, TargetSession, TargetInvitation:
 		return true
 	default:
 		return false

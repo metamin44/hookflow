@@ -711,3 +711,137 @@ func TestMigration0018BulkRetryAndAPIKeyIndexRollbackAndNonPublicSchemaIntegrati
 	}
 	assertSchemaIndexes(t, ctx, pool.Raw(), schemaName, phase18Indexes, true)
 }
+
+func TestMigration0019HumanIdentityAndSessionsRollbackAndNonPublicSchemaIntegration(t *testing.T) {
+	dbcfg := integrationConfig(t)
+	wantVersion := latestMigrationVersion(t)
+	if wantVersion < 19 {
+		t.Fatalf("expected at least 19 migrations, got %d", wantVersion)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	pool, err := NewPool(ctx, dbcfg)
+	if err != nil {
+		t.Fatalf("NewPool() error: %v", err)
+	}
+	t.Cleanup(pool.Close)
+
+	phase19Indexes := []string{
+		"idx_user_sessions_user_live",
+		"idx_user_sessions_expiry",
+		"uq_org_invitations_live_email",
+		"idx_org_invitations_org_created",
+		"idx_org_invitations_expiry",
+		"idx_user_sec_events_user_time",
+		"idx_user_sec_events_type_time",
+		"idx_members_org_role",
+		"idx_members_org_created_id",
+	}
+
+	assertSchemaIndexes(t, ctx, pool.Raw(), "public", phase19Indexes, true)
+
+	var suffix [6]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		t.Fatalf("generate schema suffix: %v", err)
+	}
+	schemaName := "hookflow_m0019_" + hex.EncodeToString(suffix[:])
+	quotedSchema := pgx.Identifier{schemaName}.Sanitize()
+
+	if _, err := pool.Raw().Exec(ctx, "CREATE SCHEMA "+quotedSchema); err != nil {
+		t.Fatalf("create isolated schema %s: %v", schemaName, err)
+	}
+	t.Cleanup(func() {
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cleanCancel()
+		if _, err := pool.Raw().Exec(cleanCtx, "DROP SCHEMA IF EXISTS "+quotedSchema+" CASCADE"); err != nil {
+			t.Errorf("drop isolated schema %s: %v", schemaName, err)
+		}
+	})
+
+	dir, err := ResolveMigrationsDir("")
+	if err != nil {
+		t.Fatalf("ResolveMigrationsDir() error: %v", err)
+	}
+	sourceURL, err := migrationSourceURL(dir)
+	if err != nil {
+		t.Fatalf("migrationSourceURL() error: %v", err)
+	}
+	src, err := new(filesource.File).Open(sourceURL)
+	if err != nil {
+		t.Fatalf("open migration source: %v", err)
+	}
+	connCfg, err := newConnConfig(dbcfg)
+	if err != nil {
+		_ = src.Close()
+		t.Fatalf("newConnConfig() error: %v", err)
+	}
+	connCfg.RuntimeParams["search_path"] = schemaName
+
+	sqlDB := stdlib.OpenDB(*connCfg)
+	if err := sqlDB.PingContext(ctx); err != nil {
+		_ = sqlDB.Close()
+		_ = src.Close()
+		t.Fatalf("ping schema db: %v", err)
+	}
+	driver, err := pgmigrate.WithInstance(sqlDB, &pgmigrate.Config{SchemaName: schemaName})
+	if err != nil {
+		_ = sqlDB.Close()
+		_ = src.Close()
+		t.Fatalf("WithInstance(%s) error: %v", schemaName, err)
+	}
+	m, err := migrate.NewWithInstance("file", src, "postgres", driver)
+	if err != nil {
+		_ = driver.Close()
+		_ = src.Close()
+		t.Fatalf("NewWithInstance(%s) error: %v", schemaName, err)
+	}
+	defer func() {
+		sErr, dErr := m.Close()
+		if closeErr := errors.Join(sErr, dErr); closeErr != nil {
+			t.Errorf("close schema migrator: %v", closeErr)
+		}
+	}()
+
+	phase19Tables := []string{"user_sessions", "organization_invitations", "user_security_events"}
+
+	if err := m.Migrate(19); err != nil {
+		t.Fatalf("schema %s Migrate(19) error: %v", schemaName, err)
+	}
+	ver, dirty, err := m.Version()
+	if err != nil || ver != 19 || dirty {
+		t.Fatalf("schema %s Version() after Migrate(19) = (%d, %t, %v), want (19, false, nil)", schemaName, ver, dirty, err)
+	}
+	assertSchemaIndexes(t, ctx, pool.Raw(), schemaName, phase19Indexes, true)
+	for _, tbl := range phase19Tables {
+		var reg *string
+		if err := pool.Raw().QueryRow(ctx, `SELECT to_regclass($1)::text`, schemaName+"."+tbl).Scan(&reg); err != nil || reg == nil {
+			t.Fatalf("expected table %s in schema %s (reg=%v, err=%v)", tbl, schemaName, reg, err)
+		}
+	}
+
+	if err := m.Migrate(18); err != nil {
+		t.Fatalf("schema %s Migrate(18) rollback error: %v", schemaName, err)
+	}
+	ver, dirty, err = m.Version()
+	if err != nil || ver != 18 || dirty {
+		t.Fatalf("schema %s Version() after Migrate(18) = (%d, %t, %v), want (18, false, nil)", schemaName, ver, dirty, err)
+	}
+	assertSchemaIndexes(t, ctx, pool.Raw(), schemaName, phase19Indexes, false)
+	for _, tbl := range phase19Tables {
+		var reg *string
+		if err := pool.Raw().QueryRow(ctx, `SELECT to_regclass($1)::text`, schemaName+"."+tbl).Scan(&reg); err != nil || reg != nil {
+			t.Fatalf("expected table %s removed in schema %s after down (reg=%v, err=%v)", tbl, schemaName, reg, err)
+		}
+	}
+
+	if err := m.Migrate(19); err != nil {
+		t.Fatalf("schema %s re-Migrate(19) error: %v", schemaName, err)
+	}
+	ver, dirty, err = m.Version()
+	if err != nil || ver != 19 || dirty {
+		t.Fatalf("schema %s Version() after re-Migrate(19) = (%d, %t, %v), want (19, false, nil)", schemaName, ver, dirty, err)
+	}
+	assertSchemaIndexes(t, ctx, pool.Raw(), schemaName, phase19Indexes, true)
+}

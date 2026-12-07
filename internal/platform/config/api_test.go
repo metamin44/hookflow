@@ -160,3 +160,47 @@ func TestLoadAPIRateLimitTrustedProxiesAndAuthCache(t *testing.T) {
 		t.Fatal("accepted invalid trusted proxy CIDR")
 	}
 }
+
+func TestLoadAPISessionConfigAndValidation(t *testing.T) {
+	cfg, err := loadAPI(lookupFrom(map[string]string{}))
+	if err != nil {
+		t.Fatalf("loadAPI() session defaults error: %v", err)
+	}
+	if cfg.Session.CookieInsecureDev || cfg.Session.IdleTTL != DefaultSessionIdleTTL ||
+		cfg.Session.AbsoluteTTL != DefaultSessionAbsoluteTTL || cfg.Session.MaxActive != DefaultSessionMaxActive {
+		t.Fatalf("unexpected session defaults: %+v", cfg.Session)
+	}
+
+	cfg, err = loadAPI(lookupFrom(map[string]string{
+		EnvSessionCookieInsecureDev: "true",
+		EnvAllowedOrigins:           "https://Console.Example.COM:8443, http://localhost:3000",
+		EnvSessionIdleTTL:           "12h",
+		EnvSessionAbsoluteTTL:       "72h",
+		EnvSessionMaxActive:         "5",
+	}))
+	if err != nil {
+		t.Fatalf("loadAPI() session overrides error: %v", err)
+	}
+	if !cfg.Session.CookieInsecureDev || cfg.Session.IdleTTL != 12*time.Hour ||
+		cfg.Session.AbsoluteTTL != 72*time.Hour || cfg.Session.MaxActive != 5 ||
+		len(cfg.Session.AllowedOrigins) != 2 ||
+		cfg.Session.AllowedOrigins[0] != "https://console.example.com:8443" {
+		t.Fatalf("unexpected session overrides: %+v", cfg.Session)
+	}
+
+	badCases := []map[string]string{
+		{EnvSessionCookieInsecureDev: "maybe"},
+		{EnvSessionIdleTTL: "0s"},
+		{EnvSessionIdleTTL: "48h", EnvSessionAbsoluteTTL: "24h"},
+		{EnvSessionMaxActive: "0"},
+		{EnvAllowedOrigins: "*"},
+		{EnvAllowedOrigins: "https://example.com/path"},
+		{EnvAllowedOrigins: "ftp://example.com"},
+		{EnvAllowedOrigins: "https://user@example.com"},
+	}
+	for _, env := range badCases {
+		if _, err := loadAPI(lookupFrom(env)); err == nil {
+			t.Fatalf("expected loadAPI failure for %+v", env)
+		}
+	}
+}

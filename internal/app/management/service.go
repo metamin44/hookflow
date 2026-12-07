@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/metamin44/hookflow/internal/app/accesskeys"
+	"github.com/metamin44/hookflow/internal/modules/apikey"
 	"github.com/metamin44/hookflow/internal/modules/audit"
 	"github.com/metamin44/hookflow/internal/modules/endpoint"
 	"github.com/metamin44/hookflow/internal/modules/history"
@@ -22,11 +23,26 @@ import (
 	"github.com/metamin44/hookflow/internal/platform/kek"
 )
 
-// Identity is the authenticated tenant principal.
+// Identity is the authenticated tenant principal (either machine API key or
+// human session). Zero-value ActorType with non-empty APIKeyID preserves
+// machine-key backward compatibility for internal callers and tests.
 type Identity struct {
+	ActorType          string
 	APIKeyID           string
+	UserID             string
+	SessionID          string
+	Role               string
 	OrganizationID     string
 	OrganizationStatus string
+}
+
+// EffectiveActorType returns audit.ActorUser for human sessions or audit.ActorAPIKey
+// for machine API keys.
+func (i Identity) EffectiveActorType() string {
+	if i.ActorType != "" {
+		return i.ActorType
+	}
+	return audit.ActorAPIKey
 }
 
 // RequestMeta carries the safe request provenance written to audit rows.
@@ -183,6 +199,9 @@ func (s *Service) CreateEndpoint(ctx context.Context, identity Identity, meta Re
 		if err != nil {
 			return err
 		}
+		if err := s.authorizeHumanScopeInTx(ctx, tx, identity, apikey.Set.AllowsEndpointWrite); err != nil {
+			return err
+		}
 		if status == organization.StatusArchived {
 			return forbidden("organization_archived", "archived organizations reject management writes")
 		}
@@ -305,6 +324,9 @@ func (s *Service) PatchEndpoint(ctx context.Context, identity Identity, meta Req
 		if err != nil {
 			return err
 		}
+		if err := s.authorizeHumanScopeInTx(ctx, tx, identity, apikey.Set.AllowsEndpointWrite); err != nil {
+			return err
+		}
 		if status == organization.StatusArchived {
 			return forbidden("organization_archived", "archived organizations reject management writes")
 		}
@@ -370,6 +392,9 @@ func (s *Service) DeleteEndpoint(ctx context.Context, identity Identity, meta Re
 		if err != nil {
 			return err
 		}
+		if err := s.authorizeHumanScopeInTx(ctx, tx, identity, apikey.Set.AllowsEndpointWrite); err != nil {
+			return err
+		}
 		if status == organization.StatusArchived {
 			return forbidden("organization_archived", "archived organizations reject management writes")
 		}
@@ -415,6 +440,9 @@ func (s *Service) RotateSecret(ctx context.Context, identity Identity, meta Requ
 	txErr := s.inTx(ctx, func(tx pgx.Tx) error {
 		status, err := organization.Lock(ctx, tx, identity.OrganizationID)
 		if err != nil {
+			return err
+		}
+		if err := s.authorizeHumanScopeInTx(ctx, tx, identity, apikey.Set.AllowsSecretRotate); err != nil {
 			return err
 		}
 		if status == organization.StatusArchived {
@@ -508,6 +536,9 @@ func (s *Service) CreateSubscription(ctx context.Context, identity Identity, met
 		if err != nil {
 			return err
 		}
+		if err := s.authorizeHumanScopeInTx(ctx, tx, identity, apikey.Set.AllowsEndpointWrite); err != nil {
+			return err
+		}
 		if status == organization.StatusArchived {
 			return forbidden("organization_archived", "archived organizations reject management writes")
 		}
@@ -557,6 +588,9 @@ func (s *Service) DeactivateSubscription(ctx context.Context, identity Identity,
 	txErr := s.inTx(ctx, func(tx pgx.Tx) error {
 		status, err := organization.Lock(ctx, tx, identity.OrganizationID)
 		if err != nil {
+			return err
+		}
+		if err := s.authorizeHumanScopeInTx(ctx, tx, identity, apikey.Set.AllowsEndpointWrite); err != nil {
 			return err
 		}
 		if status == organization.StatusArchived {
@@ -622,12 +656,22 @@ func (s *Service) writeAudit(ctx context.Context, tx pgx.Tx, identity Identity, 
 	if err != nil {
 		return internalError()
 	}
-	actorID := identity.APIKeyID
+	actorType := identity.EffectiveActorType()
+	var actorID *string
+	if actorType == audit.ActorUser {
+		if identity.UserID != "" {
+			uid := identity.UserID
+			actorID = &uid
+		}
+	} else if identity.APIKeyID != "" {
+		kid := identity.APIKeyID
+		actorID = &kid
+	}
 	return audit.Insert(ctx, tx, audit.Record{
 		ID:             auditID,
 		OrganizationID: identity.OrganizationID,
-		ActorType:      audit.ActorAPIKey,
-		ActorID:        &actorID,
+		ActorType:      actorType,
+		ActorID:        actorID,
 		Action:         action,
 		TargetType:     targetType,
 		TargetID:       targetID,

@@ -16,6 +16,8 @@ type Purger interface {
 	PurgeLeafDeliveriesBatch(ctx context.Context, now time.Time, cutoff time.Time, limit int) (int, error)
 	PurgeEventsBatch(ctx context.Context, now time.Time, cutoff time.Time, limit int) (int, error)
 	ScrubSoftDeletedEndpointSecretsBatch(ctx context.Context, now time.Time, grace time.Duration, limit int) (int, error)
+	PurgeExpiredSessionsBatch(ctx context.Context, now time.Time, grace time.Duration, limit int) (int, error)
+	PurgeExpiredInvitationsBatch(ctx context.Context, now time.Time, grace time.Duration, limit int) (int, error)
 }
 
 // Runner periodically executes bounded, leaf-first retention batches.
@@ -150,6 +152,20 @@ func (r *Runner) RunOnce(ctx context.Context) (BatchResult, error) {
 		if err != nil && firstErr == nil {
 			firstErr = err
 		}
+	}
+
+	total.SessionsDeleted, err = runTable("user_sessions", func(c context.Context) (int, error) {
+		return r.purger.PurgeExpiredSessionsBatch(c, now, r.policy.SessionsRetention, r.policy.BatchSize)
+	})
+	if err != nil && firstErr == nil {
+		firstErr = err
+	}
+
+	total.InvitationsDeleted, err = runTable("organization_invitations", func(c context.Context) (int, error) {
+		return r.purger.PurgeExpiredInvitationsBatch(c, now, r.policy.InvitationsRetention, r.policy.BatchSize)
+	})
+	if err != nil && firstErr == nil {
+		firstErr = err
 	}
 
 	return total, firstErr

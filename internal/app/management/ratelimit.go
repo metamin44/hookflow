@@ -114,6 +114,67 @@ func (l *EndpointTestRateLimiter) SetClock(now func() time.Time) {
 	}
 }
 
+const (
+	loginIPPerMinute    = 20.0
+	loginIPRPS          = loginIPPerMinute / 60.0
+	loginIPBurst        = 10.0
+	loginEmailPerMinute = 10.0
+	loginEmailRPS       = loginEmailPerMinute / 60.0
+	loginEmailBurst     = 5.0
+	defaultMaxLoginKeys = 10000
+)
+
+// LoginRateLimiter enforces bounded, per-replica per-IP and per-email login
+// attempt budgets before Argon2id verification or dummy verification runs.
+type LoginRateLimiter struct {
+	metrics   *observability.Metrics
+	now       func() time.Time
+	ipBuckets *boundedBuckets
+	emailBkts *boundedBuckets
+}
+
+// NewLoginRateLimiter constructs a bounded login rate limiter.
+func NewLoginRateLimiter(metrics *observability.Metrics) *LoginRateLimiter {
+	return &LoginRateLimiter{
+		metrics:   metrics,
+		now:       time.Now,
+		ipBuckets: newBoundedBuckets(loginIPRPS, loginIPBurst, defaultMaxLoginKeys),
+		emailBkts: newBoundedBuckets(loginEmailRPS, loginEmailBurst, defaultMaxLoginKeys),
+	}
+}
+
+// Allow checks IP and normalized-email login budgets, counting each attempt.
+func (l *LoginRateLimiter) Allow(ip, normalizedEmail string) (bool, int) {
+	if l == nil {
+		return true, 0
+	}
+	now := l.now()
+	if ip != "" {
+		if ok, retry := l.ipBuckets.allow(ip, now); !ok {
+			if l.metrics != nil {
+				l.metrics.Add("hookflow_api_rate_limited_preauth_total", 1)
+			}
+			return false, retry
+		}
+	}
+	if normalizedEmail != "" {
+		if ok, retry := l.emailBkts.allow(normalizedEmail, now); !ok {
+			if l.metrics != nil {
+				l.metrics.Add("hookflow_api_rate_limited_preauth_total", 1)
+			}
+			return false, retry
+		}
+	}
+	return true, 0
+}
+
+// SetClock overrides the clock used for token refill (intended for tests).
+func (l *LoginRateLimiter) SetClock(now func() time.Time) {
+	if l != nil && now != nil {
+		l.now = now
+	}
+}
+
 // AllowOrganization checks post-authentication per-organization budgets.
 func (l *RateLimiter) AllowOrganization(organizationID string, isIngest bool) (allowed bool, retryAfterSec int) {
 	if l == nil || !l.cfg.Enabled || organizationID == "" {

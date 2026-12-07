@@ -921,3 +921,63 @@ func TestRunPropagatesAndSanitizesRequestIDHeader(t *testing.T) {
 		t.Fatal("run() did not stop")
 	}
 }
+
+func TestRunRejectsInsecureDevCookieInProduction(t *testing.T) {
+	// 1. Production DeliverySecurity + CookieInsecureDev=true fails before opening PostgreSQL.
+	p1 := &fakePool{}
+	poolCalled := false
+	deps1 := happyDependencies(p1)
+	deps1.loadDeliverySecurity = func() (config.DeliverySecurity, error) {
+		return config.DeliverySecurity{Mode: config.ModeProduction}, nil
+	}
+	deps1.loadAPIConfig = func() (config.API, error) {
+		return config.API{
+			Addr:    "127.0.0.1:0",
+			Session: config.APISession{CookieInsecureDev: true},
+		}, nil
+	}
+	deps1.newPool = func(context.Context, config.Database) (pool, error) {
+		poolCalled = true
+		return p1, nil
+	}
+	if err := run(context.Background(), deps1); err == nil || !strings.Contains(err.Error(), config.EnvSessionCookieInsecureDev) {
+		t.Fatalf("run() in production with insecure dev cookie = %v, want rejection referencing %s", err, config.EnvSessionCookieInsecureDev)
+	}
+	if poolCalled {
+		t.Fatal("database pool must not be opened when insecure dev cookie is rejected in production")
+	}
+
+	// 2. Production Database config ModeProduction + CookieInsecureDev=true also fails closed.
+	deps2 := happyDependencies(&fakePool{})
+	deps2.loadConfig = func() (config.Config, error) {
+		cfg := testDatabaseConfig()
+		cfg.Mode = config.ModeProduction
+		return cfg, nil
+	}
+	deps2.loadAPIConfig = deps1.loadAPIConfig
+	deps2.newPool = deps1.newPool
+	if err := run(context.Background(), deps2); err == nil || !strings.Contains(err.Error(), config.EnvSessionCookieInsecureDev) {
+		t.Fatalf("run() with DB production mode and insecure dev cookie = %v, want error", err)
+	}
+
+	// 3. Direct call to defaultManagementRoutes also rejects production insecure dev cookie.
+	if _, _, err := defaultManagementRoutes(&fakePool{}, config.API{
+		Session: config.APISession{CookieInsecureDev: true},
+	}, config.DeliverySecurity{Mode: config.ModeProduction}, config.EndpointLimits{MaxActivePerOrganization: 10}, nil, slog.New(slog.NewTextHandler(io.Discard, nil))); err == nil {
+		t.Fatal("defaultManagementRoutes must reject CookieInsecureDev in production mode")
+	}
+
+	// 4. Development mode with CookieInsecureDev=true and Production mode with CookieInsecureDev=false pass startup config check.
+	depsDev := happyDependencies(&fakePool{})
+	depsDev.loadAPIConfig = deps1.loadAPIConfig
+	if _, err := loadAPIStartupConfig(depsDev); err != nil {
+		t.Fatalf("development mode with CookieInsecureDev=true unexpectedly failed: %v", err)
+	}
+	depsProdSecure := happyDependencies(&fakePool{})
+	depsProdSecure.loadDeliverySecurity = func() (config.DeliverySecurity, error) {
+		return config.DeliverySecurity{Mode: config.ModeProduction}, nil
+	}
+	if _, err := loadAPIStartupConfig(depsProdSecure); err != nil {
+		t.Fatalf("production mode with secure cookies unexpectedly failed: %v", err)
+	}
+}

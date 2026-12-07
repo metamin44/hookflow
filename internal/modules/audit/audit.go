@@ -29,6 +29,10 @@ const (
 	TargetOrganizationSubscription = "organization_subscription"
 	TargetAPIKey                   = "api_key"
 	TargetDelivery                 = "delivery"
+	TargetUser                     = "user"
+	TargetOrganizationMember       = "organization_member"
+	TargetSession                  = "session"
+	TargetInvitation               = "invitation"
 )
 
 // Record is one audit_logs row. ActorID and TargetID are optional.

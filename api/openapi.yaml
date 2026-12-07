@@ -7,11 +7,25 @@ info:
     HookFlow is a transactional-outbox webhook delivery system.
 
     ## Authentication and Scopes
-    All `/v1/` routes require an organization-scoped API key sent via
-    `Authorization: Bearer <token>` (43-character unpadded base64url). Missing,
-    malformed, unknown, revoked, or expired keys uniformly return `401`
-    (`code: "invalid_api_key"`) with `WWW-Authenticate: Bearer`. All
+    Management and read endpoints accept either an organization-scoped API key
+    via `Authorization: Bearer <token>` (43-character unpadded base64url) or a
+    PostgreSQL-backed human session cookie (`__Host-hookflow_session`,
+    `hfsess_...`). Event ingestion (`POST /v1/events`) is strictly API-key-only;
+    human sessions are rejected with `403` (`code: "api_key_required"`). Human
+    identity, session, and organization membership/invitation routes are
+    session-only; API keys are rejected with `403` (`code: "session_required"`).
+    Presenting both an `Authorization` header and a session cookie is rejected
+    with `401` (`code: "ambiguous_credentials"`).
+    Missing, malformed, unknown, revoked, or expired Bearer keys uniformly return
+    `401` (`code: "invalid_api_key"`) with `WWW-Authenticate: Bearer`. All
     authenticated `/v1/` responses include `Cache-Control: no-store`.
+
+    Human organization roles (`owner`, `admin`, `member`, `viewer`) map to
+    least-privilege subsets of control-plane permissions. Only `owner` and
+    `admin` may create/revoke API keys, read audit logs, rotate signing
+    secrets, manage billing, or invite/modify/remove non-owner members; `member`
+    (Developer-equivalent) manages endpoints, subscriptions, and manual retries;
+    `viewer` is strictly read-only.
 
     Supported scopes:
     - `events:write` — Ingest events (`POST /v1/events`); default when `-scopes` is omitted at key creation (or when a persisted key row has an empty scope array). Unknown scopes are rejected at key creation and grant no privileges on read.
@@ -79,6 +93,8 @@ tags:
     description: Organization-scoped API key metadata, creation, and revocation.
   - name: Audit Logs
     description: Organization administrative audit trail queries.
+  - name: Authentication
+    description: Human session authentication, profile, active organization switching, and password management.
   - name: Deliveries
     description: Delivery history, attempt logs, and manual delivery retries.
   - name: Endpoint Subscriptions
@@ -89,6 +105,8 @@ tags:
     description: Authenticated event ingestion and event history inspection.
   - name: Health
     description: Unauthenticated liveness and database readiness probes.
+  - name: Members & Invitations
+    description: Human organization membership, role governance, and invitation lifecycle.
   - name: Operations
     description: Read-only derived operational aggregates and endpoint health indicators.
   - name: Organization Subscriptions
@@ -256,6 +274,7 @@ paths:
         - Events
       security:
         - BearerAuth: []
+        - CookieAuth: []
       x-required-scopes:
         - deliveries:read
       parameters:
@@ -322,6 +341,7 @@ paths:
         - Events
       security:
         - BearerAuth: []
+        - CookieAuth: []
       x-required-scopes:
         - deliveries:read
       parameters:
@@ -363,6 +383,7 @@ paths:
         - Deliveries
       security:
         - BearerAuth: []
+        - CookieAuth: []
       x-required-scopes:
         - deliveries:read
       parameters:
@@ -435,6 +456,7 @@ paths:
         - Deliveries
       security:
         - BearerAuth: []
+        - CookieAuth: []
       x-required-scopes:
         - deliveries:read
       parameters:
@@ -474,6 +496,7 @@ paths:
         - Deliveries
       security:
         - BearerAuth: []
+        - CookieAuth: []
       x-required-scopes:
         - deliveries:read
       parameters:
@@ -528,6 +551,7 @@ paths:
         - Deliveries
       security:
         - BearerAuth: []
+        - CookieAuth: []
       x-required-scopes:
         - deliveries:retry
       parameters:
@@ -602,6 +626,7 @@ paths:
         - Endpoints
       security:
         - BearerAuth: []
+        - CookieAuth: []
       x-required-scopes:
         - endpoints:write
       parameters:
@@ -671,6 +696,7 @@ paths:
         - Endpoints
       security:
         - BearerAuth: []
+        - CookieAuth: []
       x-required-scopes:
         - endpoints:read
         - endpoints:write
@@ -720,6 +746,7 @@ paths:
         - Endpoints
       security:
         - BearerAuth: []
+        - CookieAuth: []
       x-required-scopes:
         - endpoints:read
         - endpoints:write
@@ -767,6 +794,7 @@ paths:
         - Endpoints
       security:
         - BearerAuth: []
+        - CookieAuth: []
       x-required-scopes:
         - endpoints:write
       parameters:
@@ -838,6 +866,7 @@ paths:
         - Endpoints
       security:
         - BearerAuth: []
+        - CookieAuth: []
       x-required-scopes:
         - endpoints:write
       parameters:
@@ -883,6 +912,7 @@ paths:
         - Deliveries
       security:
         - BearerAuth: []
+        - CookieAuth: []
       x-required-scopes:
         - deliveries:retry
       parameters:
@@ -953,6 +983,7 @@ paths:
         - Endpoints
       security:
         - BearerAuth: []
+        - CookieAuth: []
       x-required-scopes:
         - endpoints:secrets:rotate
       parameters:
@@ -1011,6 +1042,7 @@ paths:
         - Endpoint Subscriptions
       security:
         - BearerAuth: []
+        - CookieAuth: []
       x-required-scopes:
         - endpoints:read
         - endpoints:write
@@ -1061,6 +1093,7 @@ paths:
         - Endpoint Subscriptions
       security:
         - BearerAuth: []
+        - CookieAuth: []
       x-required-scopes:
         - endpoints:write
       parameters:
@@ -1137,6 +1170,7 @@ paths:
         - Endpoint Subscriptions
       security:
         - BearerAuth: []
+        - CookieAuth: []
       x-required-scopes:
         - endpoints:write
       parameters:
@@ -1182,6 +1216,7 @@ paths:
         - Organization Subscriptions
       security:
         - BearerAuth: []
+        - CookieAuth: []
       x-required-scopes:
         - billing:read
         - billing:write
@@ -1231,6 +1266,7 @@ paths:
         - Organization Subscriptions
       security:
         - BearerAuth: []
+        - CookieAuth: []
       x-required-scopes:
         - billing:write
       parameters:
@@ -1322,6 +1358,7 @@ paths:
         - Organization Subscriptions
       security:
         - BearerAuth: []
+        - CookieAuth: []
       x-required-scopes:
         - billing:write
       parameters:
@@ -1367,6 +1404,7 @@ paths:
         - Organization Subscriptions
       security:
         - BearerAuth: []
+        - CookieAuth: []
       x-required-scopes:
         - billing:read
         - billing:write
@@ -1416,6 +1454,7 @@ paths:
         - Operations
       security:
         - BearerAuth: []
+        - CookieAuth: []
       x-required-scopes:
         - operations:read
       parameters:
@@ -1462,6 +1501,7 @@ paths:
         - Operations
       security:
         - BearerAuth: []
+        - CookieAuth: []
       x-required-scopes:
         - operations:read
       parameters:
@@ -1520,6 +1560,7 @@ paths:
         - Endpoints
       security:
         - BearerAuth: []
+        - CookieAuth: []
       x-required-scopes:
         - endpoints:write
       parameters:
@@ -1597,6 +1638,7 @@ paths:
         - Audit Logs
       security:
         - BearerAuth: []
+        - CookieAuth: []
       x-required-scopes:
         - audit:read
       parameters:
@@ -1684,6 +1726,7 @@ paths:
         - API Keys
       security:
         - BearerAuth: []
+        - CookieAuth: []
       x-required-scopes:
         - api_keys:read
       parameters:
@@ -1741,6 +1784,7 @@ paths:
         - API Keys
       security:
         - BearerAuth: []
+        - CookieAuth: []
       x-required-scopes:
         - api_keys:write
       parameters:
@@ -1804,6 +1848,7 @@ paths:
         - API Keys
       security:
         - BearerAuth: []
+        - CookieAuth: []
       x-required-scopes:
         - api_keys:read
       parameters:
@@ -1843,6 +1888,7 @@ paths:
         - API Keys
       security:
         - BearerAuth: []
+        - CookieAuth: []
       x-required-scopes:
         - api_keys:write
       parameters:
@@ -1876,6 +1922,520 @@ paths:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/auth/login:
+    post:
+      operationId: authLogin
+      summary: Sign in with email and password
+      description: |
+        Authenticates a human user with email and Argon2id password, rotates a
+        fresh opaque PostgreSQL-backed session token (`hfsess_...`), and sets
+        the `__Host-hookflow_session` (or dev-mode `hookflow_session_dev`) cookie
+        together with `Cache-Control: no-store`. Unknown, disabled, or
+        passwordless accounts pay equivalent dummy verification latency and fail
+        uniformly with `401 invalid_credentials`.
+      tags:
+        - Authentication
+      security: []
+      requestBody:
+        required: true
+        description: Email address and password credentials.
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoginRequest"
+      responses:
+        "200":
+          description: Authenticated human session established.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LoginResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          description: Invalid email or password (`invalid_credentials`) or mixed credentials (`ambiguous_credentials`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "403":
+          description: Untrusted browser `Origin` or cross-site `Sec-Fetch-Site`.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/auth/logout:
+    post:
+      operationId: authLogout
+      summary: Log out of current human session
+      description: Immediately revokes the caller's active session cookie and records a `user_security_events` logout entry.
+      tags:
+        - Authentication
+      security:
+        - CookieAuth: []
+      responses:
+        "204":
+          description: Session revoked and cookie cleared.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+        "401":
+          $ref: "#/components/responses/SessionUnauthorized"
+        "403":
+          $ref: "#/components/responses/ForbiddenSessionOrRole"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/auth/logout-all:
+    post:
+      operationId: authLogoutAll
+      summary: Revoke all sessions for the current user
+      description: Immediately revokes every active session belonging to the authenticated human user and clears the session cookie.
+      tags:
+        - Authentication
+      security:
+        - CookieAuth: []
+      responses:
+        "204":
+          description: All sessions revoked and cookie cleared.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+        "401":
+          $ref: "#/components/responses/SessionUnauthorized"
+        "403":
+          $ref: "#/components/responses/ForbiddenSessionOrRole"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/auth/me:
+    get:
+      operationId: authMe
+      summary: Get current human user, active organization, and memberships
+      description: Returns the authenticated human user's safe profile, current session ID, verified active organization ID, and live organization memberships.
+      tags:
+        - Authentication
+      security:
+        - CookieAuth: []
+      responses:
+        "200":
+          description: Current human profile and organization memberships.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthMeResponse"
+        "401":
+          $ref: "#/components/responses/SessionUnauthorized"
+        "403":
+          $ref: "#/components/responses/ForbiddenSessionOrRole"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/auth/sessions/current/organization:
+    post:
+      operationId: authSwitchOrganization
+      summary: Switch the active organization for the current human session
+      description: Verifies live membership in the requested organization, rotates the session credential, updates `active_organization_id`, and emits an `auth.org_switched` audit event.
+      tags:
+        - Authentication
+      security:
+        - CookieAuth: []
+      requestBody:
+        required: true
+        description: Canonical UUID of the target organization.
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SwitchOrganizationRequest"
+      responses:
+        "200":
+          description: Active organization switched and session rotated.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SwitchOrganizationResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/SessionUnauthorized"
+        "403":
+          $ref: "#/components/responses/ForbiddenSessionOrRole"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/auth/sessions:
+    get:
+      operationId: authListSessions
+      summary: List active human sessions for the current user
+      description: Lists non-revoked, unexpired sessions belonging to the authenticated human user without exposing token hashes.
+      tags:
+        - Authentication
+      security:
+        - CookieAuth: []
+      responses:
+        "200":
+          description: Active session metadata list.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionListResponse"
+        "401":
+          $ref: "#/components/responses/SessionUnauthorized"
+        "403":
+          $ref: "#/components/responses/ForbiddenSessionOrRole"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/auth/sessions/{session_id}:
+    delete:
+      operationId: authRevokeSession
+      summary: Revoke one owned human session
+      description: Immediately revokes the identified session owned by the authenticated user.
+      tags:
+        - Authentication
+      security:
+        - CookieAuth: []
+      parameters:
+        - $ref: "#/components/parameters/SessionIDPath"
+      responses:
+        "204":
+          description: Session revoked cleanly.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+        "401":
+          $ref: "#/components/responses/SessionUnauthorized"
+        "403":
+          $ref: "#/components/responses/ForbiddenSessionOrRole"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/auth/password:
+    post:
+      operationId: authChangePassword
+      summary: Change current user password
+      description: Verifies the current password, stores a fresh Argon2id verifier, revokes all prior sessions, and rotates a new replacement session cookie.
+      tags:
+        - Authentication
+      security:
+        - CookieAuth: []
+      requestBody:
+        required: true
+        description: Current and new passwords.
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChangePasswordRequest"
+      responses:
+        "204":
+          description: Password updated and all prior sessions invalidated.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/SessionUnauthorized"
+        "403":
+          $ref: "#/components/responses/ForbiddenSessionOrRole"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/organizations/{organization_id}/members:
+    get:
+      operationId: listOrganizationMembers
+      summary: List organization members
+      description: Returns a keyset-paginated page of organization members for an authenticated human member. API keys are rejected (`403 session_required`).
+      tags:
+        - Members & Invitations
+      security:
+        - CookieAuth: []
+      x-required-roles:
+        - owner
+        - admin
+        - member
+        - viewer
+      parameters:
+        - $ref: "#/components/parameters/OrganizationIDPath"
+        - $ref: "#/components/parameters/CursorQuery"
+        - $ref: "#/components/parameters/ManagementPageSizeQuery"
+      responses:
+        "200":
+          description: Keyset-paginated list of organization members.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MemberListResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/SessionUnauthorized"
+        "403":
+          $ref: "#/components/responses/ForbiddenSessionOrRole"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/organizations/{organization_id}/members/{member_id}:
+    patch:
+      operationId: updateOrganizationMemberRole
+      summary: Update an organization member role
+      description: Updates a member's organization role (`owner`, `admin`, `member`, `viewer`) under the organization lock while blocking admin privilege escalation and last-owner demotion (`409 last_owner_protected`).
+      tags:
+        - Members & Invitations
+      security:
+        - CookieAuth: []
+      x-required-roles:
+        - owner
+        - admin
+      parameters:
+        - $ref: "#/components/parameters/OrganizationIDPath"
+        - $ref: "#/components/parameters/MemberIDPath"
+      requestBody:
+        required: true
+        description: Target member role assignment.
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateMemberRoleRequest"
+      responses:
+        "200":
+          description: Member role updated.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrganizationMember"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/SessionUnauthorized"
+        "403":
+          $ref: "#/components/responses/ForbiddenSessionOrRole"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "409":
+          description: Protected last active owner (`last_owner_protected`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+    delete:
+      operationId: removeOrganizationMember
+      summary: Remove a member from an organization
+      description: Removes the target member from the organization under lock, clears `active_organization_id` across their active sessions pointing to the organization, and blocks removal of the last active owner.
+      tags:
+        - Members & Invitations
+      security:
+        - CookieAuth: []
+      x-required-roles:
+        - owner
+        - admin
+      parameters:
+        - $ref: "#/components/parameters/OrganizationIDPath"
+        - $ref: "#/components/parameters/MemberIDPath"
+      responses:
+        "204":
+          description: Member removed from organization.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+        "401":
+          $ref: "#/components/responses/SessionUnauthorized"
+        "403":
+          $ref: "#/components/responses/ForbiddenSessionOrRole"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "409":
+          description: Protected last active owner (`last_owner_protected`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/organizations/{organization_id}/invitations:
+    post:
+      operationId: createOrganizationInvitation
+      summary: Create an organization member invitation
+      description: Mints a one-time hashed invitation token (`hfinv_...`) for the specified email and role (`72h` TTL). Only owners may invite another owner.
+      tags:
+        - Members & Invitations
+      security:
+        - CookieAuth: []
+      x-required-roles:
+        - owner
+        - admin
+      parameters:
+        - $ref: "#/components/parameters/OrganizationIDPath"
+      requestBody:
+        required: true
+        description: Email and target role for the invited user.
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateInvitationRequest"
+      responses:
+        "201":
+          description: Invitation created with one-time `invitation_token`.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateInvitationResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/SessionUnauthorized"
+        "403":
+          $ref: "#/components/responses/ForbiddenSessionOrRole"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "409":
+          description: Existing member (`member_already_exists`) or active invitation (`invitation_already_exists`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/invitations/accept:
+    post:
+      operationId: acceptOrganizationInvitation
+      summary: Accept a pending organization invitation
+      description: Consumes a one-time `hfinv_...` token under deterministic organization-first locking for an existing `active` user whose normalized email matches the invited address (self-registration is out of scope for Phase 16E).
+      tags:
+        - Members & Invitations
+      security:
+        - CookieAuth: []
+      requestBody:
+        required: true
+        description: Raw one-time invitation token.
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AcceptInvitationRequest"
+      responses:
+        "200":
+          description: Invitation accepted and membership created.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrganizationMember"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/SessionUnauthorized"
+        "403":
+          description: API key presented (`session_required`), CSRF origin check rejected, signed-in email mismatch (`invitation_email_mismatch`), or archived/suspended org.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "409":
+          description: Already accepted, revoked, or existing member conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "410":
+          description: Invitation has expired (`invitation_expired`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "500":
           $ref: "#/components/responses/InternalError"
 
@@ -1977,7 +2537,12 @@ components:
       type: http
       scheme: bearer
       bearerFormat: HookFlow API Key
-      description: Organization-scoped API key issued by `cmd/apikey create` (43-character unpadded base64url).
+      description: Organization-scoped API key issued by `cmd/apikey create` or HTTP API key creation (43-character unpadded base64url).
+    CookieAuth:
+      type: apiKey
+      in: cookie
+      name: __Host-hookflow_session
+      description: HttpOnly, Secure, SameSite=Lax PostgreSQL-backed human session cookie (`hfsess_...`; dev mode uses `hookflow_session_dev`). Unsafe cookie requests enforce strict `Origin` + `Sec-Fetch-Site` CSRF validation.
 
   headers:
     CacheControlNoStore:
@@ -2062,6 +2627,20 @@ components:
       description: Target canonical lowercase API key UUID.
       schema:
         $ref: "#/components/schemas/CanonicalUUID"
+    SessionIDPath:
+      name: session_id
+      in: path
+      required: true
+      description: Target canonical lowercase human session UUID.
+      schema:
+        $ref: "#/components/schemas/CanonicalUUID"
+    MemberIDPath:
+      name: member_id
+      in: path
+      required: true
+      description: Target canonical lowercase organization member UUID.
+      schema:
+        $ref: "#/components/schemas/CanonicalUUID"
     IdempotencyKeyHeader:
       name: Idempotency-Key
       in: header
@@ -2125,6 +2704,12 @@ components:
         $ref: "#/components/schemas/OperationWindow"
 
   responses:
+    BadRequest:
+      description: Request JSON, query parameter, or field failed validation (`invalid_request`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
     HealthMethodNotAllowed:
       description: HTTP method other than GET on a health probe.
       headers:
@@ -2147,8 +2732,20 @@ components:
         application/problem+json:
           schema:
             $ref: "#/components/schemas/ProblemDetails"
+    SessionUnauthorized:
+      description: Missing, malformed, unknown, revoked, or expired human session cookie (`session_required`, `invalid_session`) or mixed credentials (`ambiguous_credentials`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
     ForbiddenScope:
       description: Authenticated API key does not grant the required scope (`insufficient_scope`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+    ForbiddenSessionOrRole:
+      description: API key presented on a session-only route (`session_required`), CSRF validation failed (`csrf_origin_required`, `csrf_origin_forbidden`), insufficient organization role (`insufficient_role`), or organization state rejects the operation.
       content:
         application/problem+json:
           schema:
@@ -3380,6 +3977,10 @@ components:
         - organization_subscription
         - api_key
         - delivery
+        - user
+        - organization_member
+        - session
+        - invitation
 
     AuditLog:
       type: object
@@ -3575,6 +4176,8 @@ components:
         - last_used_at
         - expires_at
         - revoked_at
+        - created_by_user_id
+        - revoked_by_user_id
         - created_at
       properties:
         id:
@@ -3609,6 +4212,16 @@ components:
             - string
             - "null"
           format: date-time
+        created_by_user_id:
+          type:
+            - string
+            - "null"
+          format: uuid
+        revoked_by_user_id:
+          type:
+            - string
+            - "null"
+          format: uuid
         created_at:
           type: string
           format: date-time
@@ -3650,6 +4263,8 @@ components:
         - last_used_at
         - expires_at
         - revoked_at
+        - created_by_user_id
+        - revoked_by_user_id
         - created_at
         - api_key
       properties:
@@ -3685,6 +4300,16 @@ components:
             - string
             - "null"
           format: date-time
+        created_by_user_id:
+          type:
+            - string
+            - "null"
+          format: uuid
+        revoked_by_user_id:
+          type:
+            - string
+            - "null"
+          format: uuid
         created_at:
           type: string
           format: date-time
@@ -3705,3 +4330,347 @@ components:
             $ref: "#/components/schemas/APIKey"
         next_cursor:
           type: string
+
+    UserProfile:
+      type: object
+      description: Non-secret human user profile projection.
+      additionalProperties: false
+      required:
+        - id
+        - email
+        - name
+        - status
+        - mfa_enabled
+        - created_at
+      properties:
+        id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        email:
+          type: string
+        name:
+          type: string
+        status:
+          type: string
+          enum: [invited, active, disabled]
+        mfa_enabled:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        last_login_at:
+          type: string
+          format: date-time
+
+    UserOrganization:
+      type: object
+      description: Organization membership summary for an authenticated human user.
+      additionalProperties: false
+      required:
+        - organization_id
+        - organization_name
+        - organization_status
+        - member_id
+        - role
+      properties:
+        organization_id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        organization_name:
+          type: string
+        organization_status:
+          type: string
+          enum: [active, suspended, archived]
+        member_id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        role:
+          type: string
+          enum: [owner, admin, member, viewer]
+
+    LoginRequest:
+      type: object
+      description: Email and password credentials for interactive session sign-in.
+      additionalProperties: false
+      required:
+        - email
+        - password
+      properties:
+        email:
+          type: string
+          minLength: 3
+          maxLength: 254
+        password:
+          type: string
+          minLength: 1
+          maxLength: 128
+
+    LoginResponse:
+      type: object
+      description: Authenticated human user profile, new session ID, active organization, and memberships.
+      additionalProperties: false
+      required:
+        - user
+        - session_id
+        - organizations
+      properties:
+        user:
+          $ref: "#/components/schemas/UserProfile"
+        session_id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        active_organization_id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        organizations:
+          type: array
+          items:
+            $ref: "#/components/schemas/UserOrganization"
+
+    AuthMeResponse:
+      type: object
+      description: Current authenticated human profile, session ID, active organization, and live memberships.
+      additionalProperties: false
+      required:
+        - user
+        - session_id
+        - organizations
+      properties:
+        user:
+          $ref: "#/components/schemas/UserProfile"
+        session_id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        active_organization_id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        organizations:
+          type: array
+          items:
+            $ref: "#/components/schemas/UserOrganization"
+
+    SwitchOrganizationRequest:
+      type: object
+      description: Request to bind a verified organization membership as the session's active organization.
+      additionalProperties: false
+      required:
+        - organization_id
+      properties:
+        organization_id:
+          $ref: "#/components/schemas/CanonicalUUID"
+
+    SwitchOrganizationResponse:
+      type: object
+      description: Rotated session identifier and newly bound active organization and role.
+      additionalProperties: false
+      required:
+        - session_id
+        - active_organization_id
+        - role
+      properties:
+        session_id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        active_organization_id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        role:
+          type: string
+          enum: [owner, admin, member, viewer]
+
+    SessionMetadata:
+      type: object
+      description: Safe metadata for one active human session (never includes token hash).
+      additionalProperties: false
+      required:
+        - id
+        - created_at
+        - last_seen_at
+        - idle_expires_at
+        - absolute_expires_at
+        - current
+      properties:
+        id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        active_organization_id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        ip:
+          type: string
+        user_agent:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        last_seen_at:
+          type: string
+          format: date-time
+        idle_expires_at:
+          type: string
+          format: date-time
+        absolute_expires_at:
+          type: string
+          format: date-time
+        current:
+          type: boolean
+        revoked_at:
+          type: string
+          format: date-time
+
+    SessionListResponse:
+      type: object
+      description: Active sessions belonging to the authenticated human user.
+      additionalProperties: false
+      required:
+        - sessions
+      properties:
+        sessions:
+          type: array
+          items:
+            $ref: "#/components/schemas/SessionMetadata"
+
+    ChangePasswordRequest:
+      type: object
+      description: Authenticated password change payload requiring the current password.
+      additionalProperties: false
+      required:
+        - current_password
+        - new_password
+      properties:
+        current_password:
+          type: string
+          minLength: 1
+          maxLength: 128
+        new_password:
+          type: string
+          minLength: 12
+          maxLength: 128
+
+    OrganizationMember:
+      type: object
+      description: Organization membership record joined with safe user metadata.
+      additionalProperties: false
+      required:
+        - id
+        - organization_id
+        - user_id
+        - email
+        - name
+        - user_status
+        - role
+        - joined_at
+        - created_at
+        - updated_at
+      properties:
+        id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        organization_id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        user_id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        email:
+          type: string
+        name:
+          type: string
+        user_status:
+          type: string
+          enum: [invited, active, disabled]
+        role:
+          type: string
+          enum: [owner, admin, member, viewer]
+        invited_by:
+          $ref: "#/components/schemas/CanonicalUUID"
+        joined_at:
+          type: string
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    MemberListResponse:
+      type: object
+      description: Keyset-paginated list of organization members.
+      additionalProperties: false
+      required:
+        - members
+      properties:
+        members:
+          type: array
+          items:
+            $ref: "#/components/schemas/OrganizationMember"
+        next_cursor:
+          type: string
+
+    CreateInvitationRequest:
+      type: object
+      description: Email address and initial organization role for creating an invitation.
+      additionalProperties: false
+      required:
+        - email
+        - role
+      properties:
+        email:
+          type: string
+          minLength: 3
+          maxLength: 254
+        role:
+          type: string
+          enum: [owner, admin, member, viewer]
+
+    CreateInvitationResponse:
+      type: object
+      description: Created organization invitation metadata together with the one-time raw token.
+      additionalProperties: false
+      required:
+        - id
+        - organization_id
+        - email
+        - role
+        - expires_at
+        - created_at
+        - invitation_token
+      properties:
+        id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        organization_id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        email:
+          type: string
+        role:
+          type: string
+          enum: [owner, admin, member, viewer]
+        invited_by_user_id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        accepted_by_user_id:
+          $ref: "#/components/schemas/CanonicalUUID"
+        expires_at:
+          type: string
+          format: date-time
+        accepted_at:
+          type: string
+          format: date-time
+        revoked_at:
+          type: string
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+        invitation_token:
+          type: string
+          description: One-time invitation token (`hfinv_...`), returned only on creation.
+
+    AcceptInvitationRequest:
+      type: object
+      description: One-time invitation token (`hfinv_...`) submitted by the invited authenticated user.
+      additionalProperties: false
+      required:
+        - token
+      properties:
+        token:
+          type: string
+          minLength: 10
+          maxLength: 128
+
+    UpdateMemberRoleRequest:
+      type: object
+      description: Target organization role update for an existing member.
+      additionalProperties: false
+      required:
+        - role
+      properties:
+        role:
+          type: string
+          enum: [owner, admin, member, viewer]

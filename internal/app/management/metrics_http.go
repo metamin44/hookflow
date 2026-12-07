@@ -16,6 +16,14 @@ const (
 )
 
 var allowedRoutePatterns = map[string]struct{}{
+	authLoginPath:                 {},
+	authLogoutPath:                {},
+	authLogoutAllPath:             {},
+	authMePath:                    {},
+	authCurrentOrgSwitchPath:      {},
+	authSessionsPath:              {},
+	authSessionPath:               {},
+	authPasswordPath:              {},
 	eventsPath:                    {},
 	eventPath:                     {},
 	deliveriesPath:                {},
@@ -36,6 +44,10 @@ var allowedRoutePatterns = map[string]struct{}{
 	operationsOverviewPath:        {},
 	operationsEndpointsPath:       {},
 	auditLogsPath:                 {},
+	membersPath:                   {},
+	memberPath:                    {},
+	invitationsPath:               {},
+	acceptInvitationURL:           {},
 }
 
 type statusResponseWriter struct {

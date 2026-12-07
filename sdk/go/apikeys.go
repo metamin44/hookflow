@@ -20,16 +20,18 @@ const (
 
 // APIKey is the non-secret metadata representation of an organization API key.
 type APIKey struct {
-	ID             string     `json:"id"`
-	OrganizationID string     `json:"organization_id"`
-	Name           string     `json:"name"`
-	KeyPrefix      string     `json:"key_prefix"`
-	HashAlgorithm  string     `json:"hash_algorithm"`
-	Scopes         []string   `json:"scopes"`
-	LastUsedAt     *time.Time `json:"last_used_at"`
-	ExpiresAt      *time.Time `json:"expires_at"`
-	RevokedAt      *time.Time `json:"revoked_at"`
-	CreatedAt      time.Time  `json:"created_at"`
+	ID              string     `json:"id"`
+	OrganizationID  string     `json:"organization_id"`
+	Name            string     `json:"name"`
+	KeyPrefix       string     `json:"key_prefix"`
+	HashAlgorithm   string     `json:"hash_algorithm"`
+	Scopes          []string   `json:"scopes"`
+	LastUsedAt      *time.Time `json:"last_used_at"`
+	ExpiresAt       *time.Time `json:"expires_at"`
+	RevokedAt       *time.Time `json:"revoked_at"`
+	CreatedByUserID *string    `json:"created_by_user_id"`
+	RevokedByUserID *string    `json:"revoked_by_user_id"`
+	CreatedAt       time.Time  `json:"created_at"`
 }
 
 // CreateAPIKeyRequest configures POST /v1/organizations/{org_id}/api-keys.

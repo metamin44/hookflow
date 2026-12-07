@@ -26,13 +26,15 @@ func TestAuditValidators(t *testing.T) {
 	}
 
 	for _, valid := range []string{
-		TargetEndpoint, TargetSubscription, TargetOrganizationSubscription, TargetAPIKey, TargetDelivery,
+		TargetEndpoint, TargetSubscription, TargetOrganizationSubscription,
+		TargetAPIKey, TargetDelivery,
+		TargetUser, TargetOrganizationMember, TargetSession, TargetInvitation,
 	} {
 		if !IsTargetType(valid) {
 			t.Fatalf("IsTargetType(%q) = false, want true", valid)
 		}
 	}
-	for _, invalid := range []string{"", "organization", "member", "user", "endpoint*", "Endpoint"} {
+	for _, invalid := range []string{"", "organization", "member", "endpoint*", "Endpoint"} {
 		if IsTargetType(invalid) {
 			t.Fatalf("IsTargetType(%q) = true, want false", invalid)
 		}

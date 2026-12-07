@@ -25,7 +25,8 @@ func (f *fakeKeyStore) QueryRow(context.Context, string, ...any) pgx.Row {
 	values := []any{
 		f.record.ID, f.record.OrganizationID, f.record.Name, f.record.KeyPrefix,
 		f.record.SecretHash, f.record.HashAlgorithm, f.record.Scopes,
-		f.record.LastUsedAt, f.record.ExpiresAt, f.record.RevokedAt, f.record.CreatedAt,
+		f.record.LastUsedAt, f.record.ExpiresAt, f.record.RevokedAt,
+		f.record.CreatedByUserID, f.record.RevokedByUserID, f.record.CreatedAt,
 		f.record.OrganizationStatus,
 	}
 	return fakeRow{values: values, err: f.err}

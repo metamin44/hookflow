@@ -15,6 +15,7 @@ import (
 	"github.com/metamin44/hookflow/internal/app/delivery"
 	"github.com/metamin44/hookflow/internal/app/idempotency"
 	"github.com/metamin44/hookflow/internal/app/outbox"
+	"github.com/metamin44/hookflow/internal/modules/apikey"
 	"github.com/metamin44/hookflow/internal/modules/audit"
 	"github.com/metamin44/hookflow/internal/modules/endpoint"
 	"github.com/metamin44/hookflow/internal/modules/event"
@@ -82,6 +83,9 @@ func (s *Service) TestEndpoint(ctx context.Context, identity Identity, meta Requ
 			if errors.Is(err, organization.ErrNotFound) {
 				return notFound()
 			}
+			return err
+		}
+		if err := s.authorizeHumanScopeInTx(ctx, tx, identity, apikey.Set.AllowsEndpointWrite); err != nil {
 			return err
 		}
 		if status == organization.StatusArchived {

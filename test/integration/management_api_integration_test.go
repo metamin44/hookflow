@@ -69,16 +69,17 @@ type mgmtOptions struct {
 }
 
 type mgmtFixture struct {
-	t          *testing.T
-	pool       *pgxpool.Pool
-	raw        kek.Provider
-	provider   kek.Provider
-	service    *management.Service
-	access     *accesskeys.Service
-	server     *httptest.Server
-	client     *http.Client
-	orgID      string
-	keyCounter atomic.Int32
+	t           *testing.T
+	pool        *pgxpool.Pool
+	raw         kek.Provider
+	provider    kek.Provider
+	service     *management.Service
+	sessionAuth *management.SessionAuthenticator
+	access      *accesskeys.Service
+	server      *httptest.Server
+	client      *http.Client
+	orgID       string
+	keyCounter  atomic.Int32
 }
 
 func mgmtLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
@@ -130,6 +131,16 @@ func newMgmtFixture(t *testing.T, opts mgmtOptions) *mgmtFixture {
 	if err != nil {
 		t.Fatalf("build management handler: %v", err)
 	}
+	sa, err := management.NewSessionAuthenticator(pool.Raw(), management.SessionConfig{
+		CookieInsecureDev: true,
+		IdleTTL:           24 * time.Hour,
+		AbsoluteTTL:       7 * 24 * time.Hour,
+		MaxActive:         10,
+	}, nil)
+	if err != nil {
+		t.Fatalf("build session authenticator: %v", err)
+	}
+	handler.SetSessionAuthenticator(sa)
 	access, err := accesskeys.NewService(pool.Raw(), secrets.DefaultReader())
 	if err != nil {
 		t.Fatalf("build access key service: %v", err)
@@ -154,15 +165,16 @@ func newMgmtFixture(t *testing.T, opts mgmtOptions) *mgmtFixture {
 		}
 	})
 	return &mgmtFixture{
-		t:        t,
-		pool:     pool.Raw(),
-		raw:      provider,
-		provider: effective,
-		service:  service,
-		access:   access,
-		server:   server,
-		client:   &http.Client{Timeout: 10 * time.Second},
-		orgID:    orgID,
+		t:           t,
+		pool:        pool.Raw(),
+		raw:         provider,
+		provider:    effective,
+		service:     service,
+		sessionAuth: sa,
+		access:      access,
+		server:      server,
+		client:      &http.Client{Timeout: 10 * time.Second},
+		orgID:       orgID,
 	}
 }
 

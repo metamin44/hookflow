@@ -87,6 +87,9 @@ func defaultDependencies() dependencies {
 // defaultManagementRoutes builds the Phase 6 management handler from the
 // existing pool, the configured KEK provider and the endpoint ceiling.
 func defaultManagementRoutes(p pool, apiCfg config.API, security config.DeliverySecurity, limits config.EndpointLimits, metrics *observability.Metrics, logger *slog.Logger) (managementRoutes, io.Closer, error) {
+	if security.Mode == config.ModeProduction && apiCfg.Session.CookieInsecureDev {
+		return nil, nil, fmt.Errorf("%s must not be enabled in production mode", config.EnvSessionCookieInsecureDev)
+	}
 	rawPool, ok := p.(interface{ Raw() *pgxpool.Pool })
 	if !ok {
 		return nil, nil, errors.New("management routes require the PostgreSQL pool")
@@ -134,6 +137,12 @@ func defaultManagementRoutes(p pool, apiCfg config.API, security config.Delivery
 		closeOnErr()
 		return nil, nil, err
 	}
+	sessionAuth, err := management.NewSessionAuthenticator(rawPool.Raw(), management.SessionConfigFromAPI(apiCfg.Session), metrics)
+	if err != nil {
+		closeOnErr()
+		return nil, nil, fmt.Errorf("initialize session authenticator: %w", err)
+	}
+	handler.SetSessionAuthenticator(sessionAuth)
 	handler.SetTrustedProxyCIDRs(apiCfg.RateLimit.TrustedProxyCIDRs)
 	handler.SetMetrics(metrics)
 	if apiCfg.RateLimit.Enabled {
@@ -167,6 +176,9 @@ func loadAPIStartupConfig(deps dependencies) (apiStartupConfig, error) {
 	startup.security, err = deps.loadDeliverySecurity()
 	if err != nil {
 		return startup, fmt.Errorf("load delivery security configuration: %w", err)
+	}
+	if (cfg.Mode == config.ModeProduction || startup.security.Mode == config.ModeProduction) && startup.api.Session.CookieInsecureDev {
+		return startup, fmt.Errorf("%s must not be enabled in production mode", config.EnvSessionCookieInsecureDev)
 	}
 	startup.limits, err = deps.loadEndpointLimits()
 	if err != nil {

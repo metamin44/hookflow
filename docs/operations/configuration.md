@@ -31,6 +31,11 @@ HookFlow reads process configuration from the environment. `.env.example` contai
 | --- | --- | --- | --- |
 | `HOOKFLOW_API_ADDR` | `cmd/api` | `:8080` | Listen `host:port`; port `1..65535`; host must not contain whitespace or `/`. An empty host binds all interfaces. |
 | `HOOKFLOW_MAX_ACTIVE_ENDPOINTS_PER_ORG` | `cmd/api` | `100` when unset | Present value must be a positive integer; empty or whitespace-only is invalid. Per-organization ceiling for live `active` endpoints (U37), enforced under the organization row lock (U38). Lowering it later does not pause or delete existing endpoints. |
+| `HOOKFLOW_SESSION_COOKIE_INSECURE_DEV` | `cmd/api` | `false` | Boolean. Production uses `__Host-hookflow_session` (`Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/`). Setting `true` uses `hookflow_session_dev` without `Secure` for local non-production development only and is rejected at startup when `HOOKFLOW_DEPLOYMENT_MODE=production`. |
+| `HOOKFLOW_ALLOWED_ORIGINS` | `cmd/api` | Unset | Comma-separated exact `http://` or `https://` origin allowlist for browser CORS/CSRF (`*`, paths, queries, and fragments rejected fail-closed). Session cookies use `SameSite=Lax`, supporting same-origin and same-site sibling subdomains (not cross-site domains). |
+| `HOOKFLOW_SESSION_IDLE_TTL` | `cmd/api` | `24h` | Positive Go duration for throttled sliding session idle expiry. |
+| `HOOKFLOW_SESSION_ABSOLUTE_TTL` | `cmd/api` | `168h` (`7d`) | Positive Go duration (`>= HOOKFLOW_SESSION_IDLE_TTL`) bounding total lifetime per session. |
+| `HOOKFLOW_SESSION_MAX_ACTIVE` | `cmd/api` | `10` | Positive base-10 integer capping concurrent active human sessions per user (oldest active evicted on new login). |
 
 Routes: `GET /health/live`, `GET /health/ready`, the Phase 7 ingestion route `POST /v1/events`, the
 Phase 6 management API under `/v1/organizations/{organization_id}/endpoints` (create/list, get/PATCH/DELETE,
@@ -337,3 +342,21 @@ Cross-organization paths return `404`.
   (`428`/`412` semantics are identical to PATCH). A plan change appends a period and cancels its predecessor, while a
   same-plan status or period change rewrites the open row. `DELETE` cancels the current period and retains history.
 - All management writes append `audit_logs` rows with the acting API-key id and the changed field names only.
+
+## Human identity, sessions, and `cmd/identity`
+
+Management and Control Plane endpoints also accept PostgreSQL-backed human sessions (`__Host-hookflow_session`, opaque `hfsess_...` tokens hashed with SHA-256). Event ingestion (`POST /v1/events`) remains strictly API-key-only (`403 api_key_required`), while `/v1/auth/*`, `/v1/organizations/{organization_id}/members*`, `/v1/organizations/{organization_id}/invitations`, and `/v1/invitations/accept` require a human session (`403 session_required` for API keys). Presenting both an `Authorization` header and a session cookie returns `401 ambiguous_credentials`.
+
+Bootstrap initial organization owners and perform out-of-band recovery with `cmd/identity`:
+
+```bash
+go run ./cmd/identity bootstrap-owner -organization <uuid> -email <email> -name <name> [-password-stdin]
+go run ./cmd/identity reset-password -email <email> [-password-stdin] [-unlock]
+go run ./cmd/identity set-status -email <email> -status <active|disabled>
+```
+
+Unsafe cookie-authenticated requests require a matching `Origin` header (and reject untrusted `Sec-Fetch-Site: cross-site`). Production deployments expect HTTPS; reverse proxies in front of `cmd/api` must validate and sanitize the `Host` header before forwarding. Because session cookies are issued with `SameSite=Lax`, `HOOKFLOW_ALLOWED_ORIGINS` supports same-origin and same-site sibling-subdomain callers (e.g., `console.example.com` calling `api.example.com`), whereas cross-site frontend domains will not cause browsers to send session cookies even if listed in `HOOKFLOW_ALLOWED_ORIGINS`. Human API-key creation and revocation populate `api_keys.created_by_user_id` and `api_keys.revoked_by_user_id`; API-key and CLI `cmd/apikey` actions leave them `NULL`.
+
+Human login (`POST /v1/auth/login`) and management/pre-auth rate limiters are bounded per-replica in-process token buckets (not globally synchronized across replicas; front multi-replica deployments with edge or WAF rate limiting).
+
+Accepting an organization invitation (`POST /v1/invitations/accept`) requires an already-`active` authenticated human user whose normalized email matches the invitation address (self-registration and invited-account password setup remain deferred beyond Phase 16E). Expired, unaccepted invitations are automatically retired when re-inviting the same email address.

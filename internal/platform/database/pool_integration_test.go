@@ -46,8 +46,8 @@ func TestPoolIntegration(t *testing.T) {
 	if err := pool.Raw().QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name NOT IN ('schema_migrations', 'schema_lock')").Scan(&tableCount); err != nil {
 		t.Fatalf("count application tables: %v", err)
 	}
-	if tableCount != 15 {
-		t.Fatalf("application table count = %d, want 15", tableCount)
+	if tableCount != 18 {
+		t.Fatalf("application table count = %d, want 18", tableCount)
 	}
 
 	// Verify PostgreSQL session timeouts configured via RuntimeParams are active.

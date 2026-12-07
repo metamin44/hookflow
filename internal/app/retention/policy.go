@@ -15,6 +15,8 @@ const (
 	DefaultDeliveriesRetention      = 90 * 24 * time.Hour
 	DefaultOutboxRetention          = 7 * 24 * time.Hour
 	DefaultRetryRequestsRetention   = 72 * time.Hour
+	DefaultSessionsRetention        = 30 * 24 * time.Hour
+	DefaultInvitationsRetention     = 30 * 24 * time.Hour
 	MinAuditLogsRetention           = 365 * 24 * time.Hour
 	DefaultEndpointSecretScrubGrace = 30 * 24 * time.Hour
 
@@ -33,6 +35,8 @@ type Policy struct {
 	DeliveriesRetention      time.Duration
 	OutboxRetention          time.Duration
 	RetryRequestsRetention   time.Duration
+	SessionsRetention        time.Duration
+	InvitationsRetention     time.Duration
 	AuditLogsMinRetention    time.Duration
 	EndpointSecretScrubGrace time.Duration // 0 disables soft-deleted endpoint secret scrubbing
 	BatchSize                int
@@ -48,6 +52,8 @@ func DefaultPolicy() Policy {
 		DeliveriesRetention:      DefaultDeliveriesRetention,
 		OutboxRetention:          DefaultOutboxRetention,
 		RetryRequestsRetention:   DefaultRetryRequestsRetention,
+		SessionsRetention:        DefaultSessionsRetention,
+		InvitationsRetention:     DefaultInvitationsRetention,
 		AuditLogsMinRetention:    MinAuditLogsRetention,
 		EndpointSecretScrubGrace: DefaultEndpointSecretScrubGrace,
 		BatchSize:                DefaultBatchSize,
@@ -69,6 +75,12 @@ func (p Policy) Validate() error {
 	}
 	if p.RetryRequestsRetention <= 0 {
 		return errors.New("retention: retry requests retention must be positive")
+	}
+	if p.SessionsRetention <= 0 {
+		return errors.New("retention: sessions retention must be positive")
+	}
+	if p.InvitationsRetention <= 0 {
+		return errors.New("retention: invitations retention must be positive")
 	}
 	if p.AuditLogsMinRetention < MinAuditLogsRetention {
 		return errors.New("retention: audit logs retention must be at least 365 days")

@@ -58,10 +58,19 @@ type AuditActor struct {
 // creation.
 type CreateOptions struct {
 	Actor                 AuditActor
+	CreatedByUserID       *string
 	CallerScopes          *apikey.Set
+	AuthorizeInTx         func(ctx context.Context, tx pgx.Tx) error
 	EnforceActiveCap      bool
 	RequireExplicitScopes bool
 	ValidateFutureExpiry  bool
+}
+
+// RevokeOptions configures actor provenance and optional in-transaction
+// authorization checks on API key revocation.
+type RevokeOptions struct {
+	Actor         AuditActor
+	AuthorizeInTx func(ctx context.Context, tx pgx.Tx) error
 }
 
 // Database is the pool surface the operator service needs.
@@ -118,14 +127,15 @@ func (s *Service) CreateWithOptions(ctx context.Context, organizationID, name st
 		return "", apikey.Metadata{}, err
 	}
 	record := apikey.Record{
-		ID:             keyID,
-		OrganizationID: organizationID,
-		Name:           name,
-		KeyPrefix:      prefix,
-		SecretHash:     verifier,
-		HashAlgorithm:  apikey.Algorithm(),
-		Scopes:         granted,
-		ExpiresAt:      expiresAt,
+		ID:              keyID,
+		OrganizationID:  organizationID,
+		Name:            name,
+		KeyPrefix:       prefix,
+		SecretHash:      verifier,
+		HashAlgorithm:   apikey.Algorithm(),
+		Scopes:          granted,
+		ExpiresAt:       expiresAt,
+		CreatedByUserID: opts.CreatedByUserID,
 	}
 	actor := normalizeActor(opts.Actor)
 	createdAt, txErr := s.persistCreatedKey(ctx, organizationID, record, actor, opts)
@@ -162,7 +172,7 @@ func validateCreateInputs(organizationID, name string, scopes []string, expiresA
 func (s *Service) persistCreatedKey(ctx context.Context, organizationID string, record apikey.Record, actor AuditActor, opts CreateOptions) (time.Time, error) {
 	var createdAt time.Time
 	txErr := s.inTx(ctx, func(tx pgx.Tx) error {
-		if err := lockActiveOrgForKeyWrite(ctx, tx, organizationID, opts.ValidateFutureExpiry, record.ExpiresAt, opts.EnforceActiveCap); err != nil {
+		if err := lockActiveOrgForKeyWrite(ctx, tx, organizationID, opts.AuthorizeInTx, opts.ValidateFutureExpiry, record.ExpiresAt, opts.EnforceActiveCap); err != nil {
 			return err
 		}
 		insertedAt, err := apikey.Insert(ctx, tx, record)
@@ -185,13 +195,18 @@ func (s *Service) persistCreatedKey(ctx context.Context, organizationID string, 
 	return createdAt, txErr
 }
 
-func lockActiveOrgForKeyWrite(ctx context.Context, tx pgx.Tx, organizationID string, checkExpiry bool, expiresAt *time.Time, enforceCap bool) error {
+func lockActiveOrgForKeyWrite(ctx context.Context, tx pgx.Tx, organizationID string, authorizeInTx func(context.Context, pgx.Tx) error, checkExpiry bool, expiresAt *time.Time, enforceCap bool) error {
 	status, err := organization.Lock(ctx, tx, organizationID)
 	if err != nil {
 		if errors.Is(err, organization.ErrNotFound) {
 			return ErrOrganizationNotFound
 		}
 		return err
+	}
+	if authorizeInTx != nil {
+		if err := authorizeInTx(ctx, tx); err != nil {
+			return err
+		}
 	}
 	if status == organization.StatusArchived {
 		return ErrOrganizationArchived
@@ -275,13 +290,19 @@ func (s *Service) Revoke(ctx context.Context, organizationID, keyID string) (api
 // RevokeWithActor marks one key revoked and attributes the audit event to actor.
 // API keys are barred from revoking themselves.
 func (s *Service) RevokeWithActor(ctx context.Context, organizationID, keyID string, actor AuditActor) (apikey.Metadata, bool, error) {
+	return s.RevokeWithOptions(ctx, organizationID, keyID, RevokeOptions{Actor: actor})
+}
+
+// RevokeWithOptions marks one key revoked enforcing optional in-transaction
+// authorization under the organization lock and recording actor attribution.
+func (s *Service) RevokeWithOptions(ctx context.Context, organizationID, keyID string, opts RevokeOptions) (apikey.Metadata, bool, error) {
 	if _, err := secrets.ParseUUID(organizationID); err != nil {
 		return apikey.Metadata{}, false, ErrOrganizationNotFound
 	}
 	if _, err := secrets.ParseUUID(keyID); err != nil {
 		return apikey.Metadata{}, false, ErrKeyNotFound
 	}
-	actor = normalizeActor(actor)
+	actor := normalizeActor(opts.Actor)
 	if actor.ActorType == audit.ActorAPIKey && actor.ActorID != nil && *actor.ActorID == keyID {
 		return apikey.Metadata{}, false, ErrSelfRevocationForbidden
 	}
@@ -295,10 +316,20 @@ func (s *Service) RevokeWithActor(ctx context.Context, organizationID, keyID str
 			}
 			return err
 		}
+		if opts.AuthorizeInTx != nil {
+			if err := opts.AuthorizeInTx(ctx, tx); err != nil {
+				return err
+			}
+		}
 		if status == organization.StatusArchived {
 			return ErrOrganizationArchived
 		}
-		record, changed, err = apikey.Revoke(ctx, tx, organizationID, keyID)
+		var revokedByUserID *string
+		if actor.ActorType == audit.ActorUser && actor.ActorID != nil && *actor.ActorID != "" {
+			uid := *actor.ActorID
+			revokedByUserID = &uid
+		}
+		record, changed, err = apikey.RevokeByUser(ctx, tx, organizationID, keyID, revokedByUserID)
 		if errors.Is(err, apikey.ErrNotFound) {
 			return ErrKeyNotFound
 		}

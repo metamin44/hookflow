@@ -24,6 +24,7 @@ const cursorVersion = 1
 // Cursor kinds. A cursor is only accepted by the route that issued it.
 const (
 	CursorEvents                    = "events"
+	CursorOrgEvents                 = "org_events"
 	CursorDeliveries                = "deliveries"
 	CursorAttempts                  = "attempts"
 	CursorEndpoints                 = "endpoints"

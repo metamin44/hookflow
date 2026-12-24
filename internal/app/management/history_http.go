@@ -2,15 +2,22 @@ package management
 
 import (
 	"net/http"
+	"strings"
 
+	"github.com/metamin44/hookflow/internal/modules/apikey"
 	"github.com/metamin44/hookflow/internal/modules/history"
 )
 
 const (
-	eventPath      = eventsPath + "/{event_id}"
-	deliveriesPath = "/v1/deliveries"
-	deliveryPath   = deliveriesPath + "/{delivery_id}"
-	attemptsPath   = deliveryPath + "/attempts"
+	eventPath         = eventsPath + "/{event_id}"
+	orgEventsPath     = organizationsPath + "/events"
+	orgEventPath      = orgEventsPath + "/{event_id}"
+	deliveriesPath    = "/v1/deliveries"
+	deliveryPath      = deliveriesPath + "/{delivery_id}"
+	attemptsPath      = deliveryPath + "/attempts"
+	orgDeliveriesPath = organizationsPath + "/deliveries"
+	orgDeliveryPath   = orgDeliveriesPath + "/{delivery_id}"
+	orgAttemptsPath   = orgDeliveryPath + "/attempts"
 )
 
 type eventsListResponse struct {
@@ -29,7 +36,7 @@ type attemptsListResponse struct {
 }
 
 func (h *Handler) listEvents(w http.ResponseWriter, r *http.Request) {
-	identity, scopes, ok := h.authenticate(w, r)
+	identity, scopes, ok := h.authenticateEvent(w, r)
 	if !ok {
 		return
 	}
@@ -42,6 +49,9 @@ func (h *Handler) listEvents(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, r, appErr)
 		return
 	}
+	if r.PathValue("organization_id") != "" {
+		query.CursorKind = history.CursorOrgEvents
+	}
 	result, err := h.service.ListEvents(r.Context(), identity.OrganizationID, query, h.cursorKey(r))
 	if err != nil {
 		h.writeError(w, r, err)
@@ -51,7 +61,7 @@ func (h *Handler) listEvents(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) getEvent(w http.ResponseWriter, r *http.Request) {
-	identity, scopes, ok := h.authenticate(w, r)
+	identity, scopes, ok := h.authenticateEvent(w, r)
 	if !ok {
 		return
 	}
@@ -73,8 +83,59 @@ func (h *Handler) getEvent(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, detail)
 }
 
+// authenticateOrgScopedOrLegacyBearer enforces per-request organization binding
+// for history routes that exist in both organization-scoped and legacy top-level
+// forms:
+//   - Organization-scoped routes (/v1/organizations/{organization_id}/...)
+//     accept human cookie sessions (bound strictly to the URL organization via
+//     AuthenticateSession) and Bearer API keys (checked against the URL
+//     organization via sameTenant).
+//   - Legacy top-level routes accept Bearer API keys only; human cookie/session
+//     authentication is rejected with 403 api_key_required after pre-auth rate
+//     limiting and session authentication checks preserve 429/401 precedence.
+func (h *Handler) authenticateOrgScopedOrLegacyBearer(w http.ResponseWriter, r *http.Request, legacyCookieDetail string) (Identity, apikey.Set, bool) {
+	if r.PathValue("organization_id") != "" {
+		identity, scopes, ok := h.authenticate(w, r)
+		if !ok || !h.sameTenant(w, r, identity) {
+			return Identity{}, apikey.Set{}, false
+		}
+		return identity, scopes, true
+	}
+
+	hasAuth := strings.TrimSpace(r.Header.Get("Authorization")) != ""
+	hasCookie := h.hasAnySessionCookie(r)
+	if hasCookie && !hasAuth {
+		if h.limiter != nil {
+			if allowed, retryAfter := h.limiter.AllowPreAuth(r); !allowed {
+				h.writeError(w, r, tooManyRequests(retryAfter))
+				return Identity{}, apikey.Set{}, false
+			}
+		}
+		auth, httpErr := h.sessionAuth.AuthenticateSession(r.Context(), r, h.trustedProxies, "", false)
+		if httpErr != nil {
+			h.writeError(w, r, httpErr)
+			return Identity{}, apikey.Set{}, false
+		}
+		setAuthIdentity(r.Context(), auth.Identity)
+		h.writeError(w, r, forbidden("api_key_required", legacyCookieDetail))
+		return Identity{}, apikey.Set{}, false
+	}
+
+	return h.authenticate(w, r)
+}
+
+func (h *Handler) authenticateEvent(w http.ResponseWriter, r *http.Request) (Identity, apikey.Set, bool) {
+	return h.authenticateOrgScopedOrLegacyBearer(w, r,
+		"top-level event routes require an API key; use organization-scoped event routes for session authentication")
+}
+
+func (h *Handler) authenticateDelivery(w http.ResponseWriter, r *http.Request) (Identity, apikey.Set, bool) {
+	return h.authenticateOrgScopedOrLegacyBearer(w, r,
+		"top-level delivery routes require an API key; use organization-scoped delivery routes for session authentication")
+}
+
 func (h *Handler) listDeliveries(w http.ResponseWriter, r *http.Request) {
-	identity, scopes, ok := h.authenticate(w, r)
+	identity, scopes, ok := h.authenticateDelivery(w, r)
 	if !ok {
 		return
 	}
@@ -96,7 +157,7 @@ func (h *Handler) listDeliveries(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) getDelivery(w http.ResponseWriter, r *http.Request) {
-	identity, scopes, ok := h.authenticate(w, r)
+	identity, scopes, ok := h.authenticateDelivery(w, r)
 	if !ok {
 		return
 	}
@@ -118,7 +179,7 @@ func (h *Handler) getDelivery(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) listDeliveryAttempts(w http.ResponseWriter, r *http.Request) {
-	identity, scopes, ok := h.authenticate(w, r)
+	identity, scopes, ok := h.authenticateDelivery(w, r)
 	if !ok {
 		return
 	}

@@ -171,25 +171,32 @@ func TestOpenAPIStructureRefsAndLiveRouterParity(t *testing.T) {
 	totalOps := 0
 
 	expectedPaths := map[string]bool{
-		"/health/live":                                  true,
-		"/health/ready":                                 true,
-		"/v1/auth/login":                                true,
-		"/v1/auth/logout":                               true,
-		"/v1/auth/logout-all":                           true,
-		"/v1/auth/me":                                   true,
-		"/v1/auth/sessions/current/organization":        true,
-		"/v1/auth/sessions":                             true,
-		"/v1/auth/sessions/{session_id}":                true,
-		"/v1/auth/password":                             true,
-		"/v1/events":                                    true,
-		"/v1/events/{event_id}":                         true,
-		"/v1/deliveries":                                true,
-		"/v1/deliveries/{delivery_id}":                  true,
-		"/v1/deliveries/{delivery_id}/attempts":         true,
-		"/v1/deliveries/{delivery_id}/retry":            true,
-		"/v1/deliveries/retry":                          true,
-		"/v1/invitations/accept":                        true,
-		"/v1/organizations/{organization_id}/endpoints": true,
+		"/health/live":                               true,
+		"/health/ready":                              true,
+		"/v1/auth/login":                             true,
+		"/v1/auth/logout":                            true,
+		"/v1/auth/logout-all":                        true,
+		"/v1/auth/me":                                true,
+		"/v1/auth/sessions/current/organization":     true,
+		"/v1/auth/sessions":                          true,
+		"/v1/auth/sessions/{session_id}":             true,
+		"/v1/auth/password":                          true,
+		"/v1/events":                                 true,
+		"/v1/events/{event_id}":                      true,
+		"/v1/organizations/{organization_id}/events": true,
+		"/v1/organizations/{organization_id}/events/{event_id}": true,
+		"/v1/deliveries":                                                                              true,
+		"/v1/deliveries/{delivery_id}":                                                                true,
+		"/v1/deliveries/{delivery_id}/attempts":                                                       true,
+		"/v1/deliveries/{delivery_id}/retry":                                                          true,
+		"/v1/deliveries/retry":                                                                        true,
+		"/v1/organizations/{organization_id}/deliveries":                                              true,
+		"/v1/organizations/{organization_id}/deliveries/{delivery_id}":                                true,
+		"/v1/organizations/{organization_id}/deliveries/{delivery_id}/attempts":                       true,
+		"/v1/organizations/{organization_id}/deliveries/{delivery_id}/retry":                          true,
+		"/v1/organizations/{organization_id}/deliveries/retry":                                        true,
+		"/v1/invitations/accept":                                                                      true,
+		"/v1/organizations/{organization_id}/endpoints":                                               true,
 		"/v1/organizations/{organization_id}/endpoints/{endpoint_id}":                                 true,
 		"/v1/organizations/{organization_id}/endpoints/{endpoint_id}/test":                            true,
 		"/v1/organizations/{organization_id}/endpoints/{endpoint_id}/secret/rotate":                   true,
@@ -289,8 +296,8 @@ func TestOpenAPIStructureRefsAndLiveRouterParity(t *testing.T) {
 		}
 	}
 
-	if totalOps != 44 {
-		t.Fatalf("total OpenAPI HTTP operations = %d, want 44", totalOps)
+	if totalOps != 51 {
+		t.Fatalf("total OpenAPI HTTP operations = %d, want 51", totalOps)
 	}
 
 	// Verify outbound webhook documentation headers match server constants.
@@ -317,6 +324,60 @@ func verifyPhase16EHumanIdentitySpec(t *testing.T, doc openAPIDoc) {
 	ingestOp := doc.Paths["/v1/events"]["post"].(map[string]any)
 	if !hasSecurityScheme(ingestOp, "BearerAuth") || hasSecurityScheme(ingestOp, "CookieAuth") {
 		t.Fatalf("POST /v1/events security = %v, must be BearerAuth only", ingestOp["security"])
+	}
+	for _, legacyEvent := range []struct {
+		path   string
+		method string
+	}{
+		{"/v1/events", "get"},
+		{"/v1/events/{event_id}", "get"},
+	} {
+		op := doc.Paths[legacyEvent.path][legacyEvent.method].(map[string]any)
+		if !hasSecurityScheme(op, "BearerAuth") || hasSecurityScheme(op, "CookieAuth") {
+			t.Fatalf("%s %s security = %v, must be BearerAuth only", strings.ToUpper(legacyEvent.method), legacyEvent.path, op["security"])
+		}
+	}
+	for _, orgEvent := range []struct {
+		path   string
+		method string
+	}{
+		{"/v1/organizations/{organization_id}/events", "get"},
+		{"/v1/organizations/{organization_id}/events/{event_id}", "get"},
+	} {
+		op := doc.Paths[orgEvent.path][orgEvent.method].(map[string]any)
+		if !hasSecurityScheme(op, "BearerAuth") || !hasSecurityScheme(op, "CookieAuth") {
+			t.Fatalf("%s %s security = %v, must allow BearerAuth and CookieAuth", strings.ToUpper(orgEvent.method), orgEvent.path, op["security"])
+		}
+	}
+	for _, legacyDelivery := range []struct {
+		path   string
+		method string
+	}{
+		{"/v1/deliveries", "get"},
+		{"/v1/deliveries/{delivery_id}", "get"},
+		{"/v1/deliveries/{delivery_id}/attempts", "get"},
+		{"/v1/deliveries/{delivery_id}/retry", "post"},
+		{"/v1/deliveries/retry", "post"},
+	} {
+		op := doc.Paths[legacyDelivery.path][legacyDelivery.method].(map[string]any)
+		if !hasSecurityScheme(op, "BearerAuth") || hasSecurityScheme(op, "CookieAuth") {
+			t.Fatalf("%s %s security = %v, must be BearerAuth only", strings.ToUpper(legacyDelivery.method), legacyDelivery.path, op["security"])
+		}
+	}
+	for _, orgDelivery := range []struct {
+		path   string
+		method string
+	}{
+		{"/v1/organizations/{organization_id}/deliveries", "get"},
+		{"/v1/organizations/{organization_id}/deliveries/{delivery_id}", "get"},
+		{"/v1/organizations/{organization_id}/deliveries/{delivery_id}/attempts", "get"},
+		{"/v1/organizations/{organization_id}/deliveries/{delivery_id}/retry", "post"},
+		{"/v1/organizations/{organization_id}/deliveries/retry", "post"},
+	} {
+		op := doc.Paths[orgDelivery.path][orgDelivery.method].(map[string]any)
+		if !hasSecurityScheme(op, "BearerAuth") || !hasSecurityScheme(op, "CookieAuth") {
+			t.Fatalf("%s %s security = %v, must allow BearerAuth and CookieAuth", strings.ToUpper(orgDelivery.method), orgDelivery.path, op["security"])
+		}
 	}
 	for _, humanOnly := range []string{
 		"/v1/auth/me",

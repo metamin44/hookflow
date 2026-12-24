@@ -17,6 +17,7 @@ type EventListQuery struct {
 	ReceivedFrom *time.Time
 	ReceivedTo   *time.Time
 	Cursor       string
+	CursorKind   string
 	PageSize     int
 }
 
@@ -65,7 +66,11 @@ func (s *Service) ListEvents(ctx context.Context, organizationID string, query E
 		ReceivedFrom: query.ReceivedFrom,
 		ReceivedTo:   query.ReceivedTo,
 	}
-	after, appErr := decodePosition(codec, query.Cursor, history.CursorEvents, organizationID, "", filter.Fingerprint())
+	cursorKind := query.CursorKind
+	if cursorKind == "" {
+		cursorKind = history.CursorEvents
+	}
+	after, appErr := decodePosition(codec, query.Cursor, cursorKind, organizationID, "", filter.Fingerprint())
 	if appErr != nil {
 		return EventListResult{}, appErr
 	}
@@ -77,7 +82,7 @@ func (s *Service) ListEvents(ctx context.Context, organizationID string, query E
 	if hasMore {
 		last := records[len(records)-1]
 		cursor, err := codec.Encode(history.Cursor{
-			Kind:           history.CursorEvents,
+			Kind:           cursorKind,
 			OrganizationID: organizationID,
 			Filters:        filter.Fingerprint(),
 			Time:           last.ReceivedAt,

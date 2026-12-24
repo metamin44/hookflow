@@ -24,8 +24,9 @@ import (
 )
 
 const (
-	bulkRetryPath   = deliveriesPath + "/retry"
-	maxBulkRetryIDs = 100
+	bulkRetryPath    = deliveriesPath + "/retry"
+	orgBulkRetryPath = orgDeliveriesPath + "/retry"
+	maxBulkRetryIDs  = 100
 )
 
 // BulkRetrySummary reports aggregate counts across one bulk retry call.
@@ -359,7 +360,7 @@ func bulkRetryRequestHash(deliveryIDs []string) []byte {
 }
 
 func (h *Handler) bulkRetryDeliveries(w http.ResponseWriter, r *http.Request) {
-	identity, scopes, ok := h.authenticate(w, r)
+	identity, scopes, ok := h.authenticateDelivery(w, r)
 	if !ok {
 		return
 	}

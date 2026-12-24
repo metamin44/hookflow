@@ -8,7 +8,7 @@ This guide walks an external Go developer through running HookFlow locally, boot
 
 ## 1. Prerequisites
 
-- **Go 1.27.4** for building and running the HookFlow server binaries (`go.mod` requires `1.27.4`; the standalone Go SDK at `sdk/go` requires Go **1.26+**).
+- **Go 1.27.5** for building and running the HookFlow server binaries (`go.mod` requires `1.27.5`; the standalone Go SDK at `sdk/go` requires Go **1.26+**).
 - **Docker** with Compose v2 (starts pinned PostgreSQL 18 and RabbitMQ 4.4.1 containers).
 - `curl` (for quick HTTP checks).
 

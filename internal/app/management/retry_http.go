@@ -5,7 +5,10 @@ import (
 	"time"
 )
 
-const retryPath = deliveryPath + "/retry"
+const (
+	retryPath    = deliveryPath + "/retry"
+	orgRetryPath = orgDeliveryPath + "/retry"
+)
 
 type retryDeliveryResponse struct {
 	ID               string    `json:"id"`
@@ -19,7 +22,7 @@ type retryDeliveryResponse struct {
 }
 
 func (h *Handler) retryDelivery(w http.ResponseWriter, r *http.Request) {
-	identity, scopes, ok := h.authenticate(w, r)
+	identity, scopes, ok := h.authenticateDelivery(w, r)
 	if !ok {
 		return
 	}
@@ -47,7 +50,11 @@ func (h *Handler) retryDelivery(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusOK
 		w.Header().Set("HookFlow-Idempotent-Replay", "true")
 	}
-	w.Header().Set("Location", deliveriesPath+"/"+result.ID)
+	location := deliveriesPath + "/" + result.ID
+	if r.PathValue("organization_id") != "" {
+		location = "/v1/organizations/" + identity.OrganizationID + "/deliveries/" + result.ID
+	}
+	w.Header().Set("Location", location)
 	writeJSON(w, status, retryDeliveryResponse{
 		ID: result.ID, EventID: result.EventID, EndpointID: result.EndpointID,
 		Generation: result.Generation, ParentDeliveryID: result.ParentDeliveryID,

@@ -148,10 +148,25 @@ func TestPhase16EHumanAuthSessionsRotationCSRFAndSecurityEventsIntegration(t *te
 		t.Fatalf("expected hashed session row in DB, count=%d err=%v", sessCount, err)
 	}
 
-	// Without active organization selected, top-level /v1/deliveries returns 403 no_active_organization.
-	respNoOrg, bodyNoOrg := doCookieReq(t, f, http.MethodGet, "/v1/deliveries", cookie1, "")
-	if respNoOrg.StatusCode != http.StatusForbidden || !strings.Contains(string(bodyNoOrg), "no_active_organization") {
-		t.Fatalf("expected no_active_organization, got (%d, %s)", respNoOrg.StatusCode, bodyNoOrg)
+	// Multi-org users start with active_organization_id = null on /v1/auth/me.
+	respMeInitial, bodyMeInitial := doCookieReq(t, f, http.MethodGet, "/v1/auth/me", cookie1, "")
+	if respMeInitial.StatusCode != http.StatusOK {
+		t.Fatalf("initial /v1/auth/me failed: (%d, %s)", respMeInitial.StatusCode, bodyMeInitial)
+	}
+	var meInitial struct {
+		ActiveOrganizationID *string `json:"active_organization_id"`
+	}
+	if err := json.Unmarshal(bodyMeInitial, &meInitial); err != nil {
+		t.Fatalf("decode initial /v1/auth/me: %v", err)
+	}
+	if meInitial.ActiveOrganizationID != nil {
+		t.Fatalf("expected nil active_organization_id on multi-org login, got %q", *meInitial.ActiveOrganizationID)
+	}
+
+	// Legacy top-level /v1/deliveries is Bearer API-key-only; cookie sessions receive 403 api_key_required.
+	respLegacyBefore, bodyLegacyBefore := doCookieReq(t, f, http.MethodGet, "/v1/deliveries", cookie1, "")
+	if respLegacyBefore.StatusCode != http.StatusForbidden || !strings.Contains(string(bodyLegacyBefore), "api_key_required") {
+		t.Fatalf("expected api_key_required on legacy /v1/deliveries, got (%d, %s)", respLegacyBefore.StatusCode, bodyLegacyBefore)
 	}
 
 	// CSRF test: unsafe cookie request without Origin must fail 403 csrf_origin_required.
@@ -168,7 +183,7 @@ func TestPhase16EHumanAuthSessionsRotationCSRFAndSecurityEventsIntegration(t *te
 		t.Fatalf("missing Origin on unsafe cookie POST returned %d, want 403", respCSRF.StatusCode)
 	}
 
-	// Switch active org -> rotates session cookie and unlocks non-prefixed /v1/deliveries.
+	// Switch active org -> rotates session cookie and updates active_organization_id.
 	respSwitch, bodySwitch := doCookieReq(t, f, http.MethodPost, "/v1/auth/sessions/current/organization",
 		cookie1, `{"organization_id":"`+f.orgID+`"}`)
 	if respSwitch.StatusCode != http.StatusOK {
@@ -183,18 +198,45 @@ func TestPhase16EHumanAuthSessionsRotationCSRFAndSecurityEventsIntegration(t *te
 	if respOld.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("old rotated cookie still accepted: status=%d", respOld.StatusCode)
 	}
-	// New cookie2 reads /v1/deliveries cleanly.
-	respDeliv, _ := doCookieReq(t, f, http.MethodGet, "/v1/deliveries", cookie2, "")
+	// New cookie2 reports the selected active_organization_id on /v1/auth/me.
+	respMeActive, bodyMeActive := doCookieReq(t, f, http.MethodGet, "/v1/auth/me", cookie2, "")
+	if respMeActive.StatusCode != http.StatusOK {
+		t.Fatalf("/v1/auth/me after org switch failed: (%d, %s)", respMeActive.StatusCode, bodyMeActive)
+	}
+	var meActive struct {
+		ActiveOrganizationID *string `json:"active_organization_id"`
+	}
+	if err := json.Unmarshal(bodyMeActive, &meActive); err != nil {
+		t.Fatalf("decode active /v1/auth/me: %v", err)
+	}
+	if meActive.ActiveOrganizationID == nil || *meActive.ActiveOrganizationID != f.orgID {
+		t.Fatalf("active_organization_id after switch = %v, want %s", meActive.ActiveOrganizationID, f.orgID)
+	}
+	// Legacy top-level /v1/deliveries remains Bearer-only even after active org selection.
+	respLegacyAfter, bodyLegacyAfter := doCookieReq(t, f, http.MethodGet, "/v1/deliveries", cookie2, "")
+	if respLegacyAfter.StatusCode != http.StatusForbidden || !strings.Contains(string(bodyLegacyAfter), "api_key_required") {
+		t.Fatalf("legacy /v1/deliveries after org switch = (%d, %s), want 403 api_key_required", respLegacyAfter.StatusCode, bodyLegacyAfter)
+	}
+	// Organization-scoped cookie-authenticated deliveries and events routes succeed for member org.
+	respDeliv, bodyDeliv := doCookieReq(t, f, http.MethodGet, f.orgPath()+"/deliveries", cookie2, "")
 	if respDeliv.StatusCode != http.StatusOK {
-		t.Fatalf("GET /v1/deliveries with active org failed: status=%d", respDeliv.StatusCode)
+		t.Fatalf("GET %s/deliveries with rotated cookie failed: (%d, %s)", f.orgPath(), respDeliv.StatusCode, bodyDeliv)
+	}
+	respEvents, bodyEvents := doCookieReq(t, f, http.MethodGet, f.orgPath()+"/events", cookie2, "")
+	if respEvents.StatusCode != http.StatusOK {
+		t.Fatalf("GET %s/events with rotated cookie failed: (%d, %s)", f.orgPath(), respEvents.StatusCode, bodyEvents)
 	}
 
-	// Switching to non-member organization returns 404.
+	// Switching to or reading a non-member organization returns 404.
 	unownedOrg := mustID(t)
 	respForeign, _ := doCookieReq(t, f, http.MethodPost, "/v1/auth/sessions/current/organization",
 		cookie2, `{"organization_id":"`+unownedOrg+`"}`)
 	if respForeign.StatusCode != http.StatusNotFound {
 		t.Fatalf("foreign org switch status = %d, want 404", respForeign.StatusCode)
+	}
+	respForeignDeliv, _ := doCookieReq(t, f, http.MethodGet, "/v1/organizations/"+unownedOrg+"/deliveries", cookie2, "")
+	if respForeignDeliv.StatusCode != http.StatusNotFound {
+		t.Fatalf("foreign org-scoped deliveries status = %d, want 404", respForeignDeliv.StatusCode)
 	}
 
 	// Password change revokes other sessions and rotates current session.

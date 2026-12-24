@@ -163,6 +163,14 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("POST "+retryPath, h.retryDelivery)
 	h.mux.HandleFunc("POST "+bulkRetryPath, h.bulkRetryDeliveries)
 
+	h.mux.HandleFunc("GET "+orgEventsPath, h.listEvents)
+	h.mux.HandleFunc("GET "+orgEventPath, h.getEvent)
+	h.mux.HandleFunc("GET "+orgDeliveriesPath, h.listDeliveries)
+	h.mux.HandleFunc("GET "+orgDeliveryPath, h.getDelivery)
+	h.mux.HandleFunc("GET "+orgAttemptsPath, h.listDeliveryAttempts)
+	h.mux.HandleFunc("POST "+orgRetryPath, h.retryDelivery)
+	h.mux.HandleFunc("POST "+orgBulkRetryPath, h.bulkRetryDeliveries)
+
 	h.mux.HandleFunc("POST "+endpointsPath, h.createEndpoint)
 	h.mux.HandleFunc("GET "+endpointsPath, h.listEndpoints)
 	h.mux.HandleFunc("GET "+endpointPath, h.getEndpoint)
@@ -231,6 +239,18 @@ func (h *Handler) routes() {
 		http.MethodPatch, http.MethodDelete, http.MethodOptions,
 	} {
 		h.mux.HandleFunc(method+" "+bulkRetryPath, h.methodNotAllowed("POST"))
+	}
+	h.mux.HandleFunc(orgEventsPath, h.methodNotAllowed("GET"))
+	h.mux.HandleFunc(orgEventPath, h.methodNotAllowed("GET"))
+	h.mux.HandleFunc(orgDeliveriesPath, h.methodNotAllowed("GET"))
+	h.mux.HandleFunc(orgDeliveryPath, h.methodNotAllowed("GET"))
+	h.mux.HandleFunc(orgAttemptsPath, h.methodNotAllowed("GET"))
+	h.mux.HandleFunc(orgRetryPath, h.methodNotAllowed("POST"))
+	for _, method := range []string{
+		http.MethodGet, http.MethodHead, http.MethodPut,
+		http.MethodPatch, http.MethodDelete, http.MethodOptions,
+	} {
+		h.mux.HandleFunc(method+" "+orgBulkRetryPath, h.methodNotAllowed("POST"))
 	}
 	h.mux.HandleFunc("/", h.unknownRoute)
 }

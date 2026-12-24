@@ -264,6 +264,10 @@ paths:
         belonging to the authenticated API key's organization. Event summaries
         never include `payload`.
 
+        **Authentication:** Bearer API key only. Human cookie sessions are
+        rejected with `403 api_key_required`; browser/session clients must use
+        `GET /v1/organizations/{organization_id}/events`.
+
         **Required scope:** `deliveries:read` (independent; not implied by any
         other scope).
 
@@ -274,7 +278,6 @@ paths:
         - Events
       security:
         - BearerAuth: []
-        - CookieAuth: []
       x-required-scopes:
         - deliveries:read
       parameters:
@@ -321,9 +324,15 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
-          $ref: "#/components/responses/ForbiddenScope"
+          description: Insufficient scope (`insufficient_scope`) or human session cookie presented on a Bearer-only route (`api_key_required`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
         "405":
           $ref: "#/components/responses/MethodNotAllowed"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "500":
           $ref: "#/components/responses/InternalError"
 
@@ -336,6 +345,143 @@ paths:
         and up to 100 newest-first inline delivery summaries (with
         `deliveries_truncated: true` when more exist).
 
+        **Authentication:** Bearer API key only. Human cookie sessions are
+        rejected with `403 api_key_required`; browser/session clients must use
+        `GET /v1/organizations/{organization_id}/events/{event_id}`.
+
+        **Required scope:** `deliveries:read`.
+      tags:
+        - Events
+      security:
+        - BearerAuth: []
+      x-required-scopes:
+        - deliveries:read
+      parameters:
+        - $ref: "#/components/parameters/EventIDPath"
+      responses:
+        "200":
+          description: Event detail with payload and bounded delivery summaries.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EventDetail"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Insufficient scope (`insufficient_scope`) or human session cookie presented on a Bearer-only route (`api_key_required`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/organizations/{organization_id}/events:
+    get:
+      operationId: listOrganizationEvents
+      summary: List ingested events for an organization
+      description: |
+        Organization-scoped event listing bound strictly to the
+        `{organization_id}` path parameter. Returns one newest-first
+        (`received_at DESC, id DESC`) keyset-paginated page of event summaries.
+        Event summaries never include `payload`.
+
+        Supports human cookie sessions (validating live membership and role in
+        `{organization_id}` independently of `session.active_organization_id`)
+        and Bearer API keys belonging to `{organization_id}`.
+
+        **Required scope:** `deliveries:read` (independent; not implied by any
+        other scope).
+
+        Unknown or repeated query parameters are rejected. Continuation cursors
+        are HMAC-bound to the caller's credential, route, organization, and
+        exact filter set, and cannot be reused across legacy `/v1/events` and
+        organization-scoped routes.
+      tags:
+        - Events
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      x-required-scopes:
+        - deliveries:read
+      parameters:
+        - $ref: "#/components/parameters/OrganizationIDPath"
+        - name: type
+          in: query
+          description: Exact event type filter (1–160 lowercase characters `[a-z0-9_.-]`).
+          schema:
+            $ref: "#/components/schemas/EventType"
+        - name: endpoint_id
+          in: query
+          description: Filter to events that have at least one delivery targeting this canonical lowercase endpoint UUID.
+          schema:
+            $ref: "#/components/schemas/CanonicalUUID"
+        - name: received_from
+          in: query
+          description: Inclusive lower bound on `received_at` (RFC 3339 timestamp). Must be earlier than `received_to` when both are supplied.
+          schema:
+            type: string
+            format: date-time
+        - name: received_to
+          in: query
+          description: Exclusive upper bound on `received_at` (RFC 3339 timestamp).
+          schema:
+            type: string
+            format: date-time
+        - $ref: "#/components/parameters/CursorQuery"
+        - $ref: "#/components/parameters/PageSizeQuery"
+      responses:
+        "200":
+          description: One page of event summaries.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EventListResponse"
+        "400":
+          description: Invalid or unknown filter, invalid time window, invalid page size, or invalid/mismatched cursor.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/ForbiddenScope"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/organizations/{organization_id}/events/{event_id}:
+    get:
+      operationId: getOrganizationEvent
+      summary: Get event details, stored payload, and delivery summaries for an organization
+      description: |
+        Organization-scoped event detail bound strictly to `{organization_id}`.
+        Returns one event including its stored JSON payload and up to 100
+        newest-first inline delivery summaries (with
+        `deliveries_truncated: true` when more exist).
+
+        Supports human cookie sessions (validating live membership and role in
+        `{organization_id}` independently of `session.active_organization_id`)
+        and Bearer API keys belonging to `{organization_id}`.
+
         **Required scope:** `deliveries:read`.
       tags:
         - Events
@@ -345,6 +491,7 @@ paths:
       x-required-scopes:
         - deliveries:read
       parameters:
+        - $ref: "#/components/parameters/OrganizationIDPath"
         - $ref: "#/components/parameters/EventIDPath"
       responses:
         "200":
@@ -364,6 +511,8 @@ paths:
           $ref: "#/components/responses/NotFound"
         "405":
           $ref: "#/components/responses/MethodNotAllowed"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "500":
           $ref: "#/components/responses/InternalError"
 
@@ -377,13 +526,16 @@ paths:
         key's organization, with optional filters on event, endpoint, stored
         delivery state, and creation time window.
 
+        **Authentication:** Bearer API key only. Human cookie sessions are
+        rejected with `403 api_key_required`; browser/session clients must use
+        `GET /v1/organizations/{organization_id}/deliveries`.
+
         **Required scope:** `deliveries:read` (independent; not implied by any
         other scope).
       tags:
         - Deliveries
       security:
         - BearerAuth: []
-        - CookieAuth: []
       x-required-scopes:
         - deliveries:read
       parameters:
@@ -435,9 +587,15 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
-          $ref: "#/components/responses/ForbiddenScope"
+          description: Insufficient scope (`insufficient_scope`) or human session cookie presented on a Bearer-only route (`api_key_required`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
         "405":
           $ref: "#/components/responses/MethodNotAllowed"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "500":
           $ref: "#/components/responses/InternalError"
 
@@ -450,13 +608,16 @@ paths:
         its owning event type, update timestamp, generation linkage, lease
         progress status, and bounded sanitized diagnostics.
 
+        **Authentication:** Bearer API key only. Human cookie sessions are
+        rejected with `403 api_key_required`; browser/session clients must use
+        `GET /v1/organizations/{organization_id}/deliveries/{delivery_id}`.
+
         **Required scope:** `deliveries:read` (independent; not implied by any
         other scope).
       tags:
         - Deliveries
       security:
         - BearerAuth: []
-        - CookieAuth: []
       x-required-scopes:
         - deliveries:read
       parameters:
@@ -474,11 +635,17 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
-          $ref: "#/components/responses/ForbiddenScope"
+          description: Insufficient scope (`insufficient_scope`) or human session cookie presented on a Bearer-only route (`api_key_required`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
         "404":
           $ref: "#/components/responses/NotFound"
         "405":
           $ref: "#/components/responses/MethodNotAllowed"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "500":
           $ref: "#/components/responses/InternalError"
 
@@ -491,12 +658,15 @@ paths:
         execution attempts. Receiver response headers and response-body
         snippets are never exposed.
 
+        **Authentication:** Bearer API key only. Human cookie sessions are
+        rejected with `403 api_key_required`; browser/session clients must use
+        `GET /v1/organizations/{organization_id}/deliveries/{delivery_id}/attempts`.
+
         **Required scope:** `deliveries:read`.
       tags:
         - Deliveries
       security:
         - BearerAuth: []
-        - CookieAuth: []
       x-required-scopes:
         - deliveries:read
       parameters:
@@ -522,11 +692,17 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
-          $ref: "#/components/responses/ForbiddenScope"
+          description: Insufficient scope (`insufficient_scope`) or human session cookie presented on a Bearer-only route (`api_key_required`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
         "404":
           $ref: "#/components/responses/NotFound"
         "405":
           $ref: "#/components/responses/MethodNotAllowed"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "500":
           $ref: "#/components/responses/InternalError"
 
@@ -545,13 +721,16 @@ paths:
         is not leased by a worker, the owning event has not expired, the target
         endpoint is active and not deleted, and the organization is active.
 
+        **Authentication:** Bearer API key only. Human cookie sessions are
+        rejected with `403 api_key_required`; browser/session clients must use
+        `POST /v1/organizations/{organization_id}/deliveries/{delivery_id}/retry`.
+
         **Required scope:** `deliveries:retry` (independent; does not imply
         `deliveries:read`).
       tags:
         - Deliveries
       security:
         - BearerAuth: []
-        - CookieAuth: []
       x-required-scopes:
         - deliveries:retry
       parameters:
@@ -591,7 +770,7 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
-          description: Insufficient scope (`insufficient_scope`) or inactive organization (`organization_suspended`, `organization_archived`).
+          description: Insufficient scope (`insufficient_scope`), inactive organization (`organization_suspended`, `organization_archived`), or human session cookie presented on a Bearer-only route (`api_key_required`).
           content:
             application/problem+json:
               schema:
@@ -608,6 +787,273 @@ paths:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/organizations/{organization_id}/deliveries:
+    get:
+      operationId: listOrganizationDeliveries
+      summary: List webhook deliveries for an organization
+      description: |
+        Organization-scoped delivery listing bound strictly to the
+        `{organization_id}` path parameter. Returns one newest-first
+        (`created_at DESC, id DESC`) keyset-paginated page of delivery
+        summaries with optional filters on event, endpoint, stored delivery
+        state, and creation time window.
+
+        Supports human cookie sessions (validating live membership and role in
+        `{organization_id}` independently of `session.active_organization_id`)
+        and Bearer API keys belonging to `{organization_id}`.
+
+        **Required scope:** `deliveries:read` (independent; not implied by any
+        other scope).
+      tags:
+        - Deliveries
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      x-required-scopes:
+        - deliveries:read
+      parameters:
+        - $ref: "#/components/parameters/OrganizationIDPath"
+        - name: event_id
+          in: query
+          description: Filter deliveries belonging to this canonical lowercase event UUID.
+          schema:
+            $ref: "#/components/schemas/CanonicalUUID"
+        - name: endpoint_id
+          in: query
+          description: Filter deliveries targeting this canonical lowercase endpoint UUID.
+          schema:
+            $ref: "#/components/schemas/CanonicalUUID"
+        - name: state
+          in: query
+          description: Filter by stored delivery state.
+          schema:
+            $ref: "#/components/schemas/DeliveryState"
+        - name: created_from
+          in: query
+          description: Inclusive lower bound on `created_at` (RFC 3339 timestamp). Must be earlier than `created_to` when both are supplied.
+          schema:
+            type: string
+            format: date-time
+        - name: created_to
+          in: query
+          description: Exclusive upper bound on `created_at` (RFC 3339 timestamp).
+          schema:
+            type: string
+            format: date-time
+        - $ref: "#/components/parameters/CursorQuery"
+        - $ref: "#/components/parameters/PageSizeQuery"
+      responses:
+        "200":
+          description: One page of delivery summaries.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeliveryListResponse"
+        "400":
+          description: Invalid or unknown filter, invalid state, invalid time window, invalid page size, or invalid cursor.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/ForbiddenScope"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/organizations/{organization_id}/deliveries/{delivery_id}:
+    get:
+      operationId: getOrganizationDelivery
+      summary: Get delivery details for an organization
+      description: |
+        Organization-scoped delivery detail bound strictly to `{organization_id}`.
+        Returns one delivery summary enriched with its owning event type, update
+        timestamp, generation linkage, lease progress status, and bounded
+        sanitized diagnostics.
+
+        **Required scope:** `deliveries:read` (independent; not implied by any
+        other scope).
+      tags:
+        - Deliveries
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      x-required-scopes:
+        - deliveries:read
+      parameters:
+        - $ref: "#/components/parameters/OrganizationIDPath"
+        - $ref: "#/components/parameters/DeliveryIDPath"
+      responses:
+        "200":
+          description: Delivery detail.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeliveryDetail"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/ForbiddenScope"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/organizations/{organization_id}/deliveries/{delivery_id}/attempts:
+    get:
+      operationId: listOrganizationDeliveryAttempts
+      summary: List completed HTTP attempts for an organization delivery
+      description: |
+        Organization-scoped delivery attempt history bound strictly to
+        `{organization_id}`, ordered oldest-first (`attempt_number ASC`).
+        Receiver response headers and response-body snippets are never exposed.
+
+        **Required scope:** `deliveries:read`.
+      tags:
+        - Deliveries
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      x-required-scopes:
+        - deliveries:read
+      parameters:
+        - $ref: "#/components/parameters/OrganizationIDPath"
+        - $ref: "#/components/parameters/DeliveryIDPath"
+        - $ref: "#/components/parameters/CursorQuery"
+        - $ref: "#/components/parameters/PageSizeQuery"
+      responses:
+        "200":
+          description: One page of delivery attempts.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AttemptListResponse"
+        "400":
+          description: Invalid or unknown filter, invalid page size, or invalid cursor.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/ForbiddenScope"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/organizations/{organization_id}/deliveries/{delivery_id}/retry:
+    post:
+      operationId: retryOrganizationDelivery
+      summary: Manually create a new delivery generation from a failed organization delivery
+      description: |
+        Organization-scoped manual retry bound strictly to `{organization_id}`.
+        Creates a new `pending` delivery generation (`generation = max + 1`,
+        `parent_delivery_id = {delivery_id}`) without mutating the source event,
+        delivery, or attempts.
+
+        Takes no request body. Requires `Idempotency-Key` (72-hour window).
+        Returns `Location: /v1/organizations/{organization_id}/deliveries/{new_id}`.
+        Supports human cookie sessions (with CSRF Origin validation and live
+        in-transaction membership/role/org-status checks) and Bearer API keys
+        belonging to `{organization_id}`.
+
+        **Required scope:** `deliveries:retry` (independent; does not imply
+        `deliveries:read`).
+      tags:
+        - Deliveries
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      x-required-scopes:
+        - deliveries:retry
+      parameters:
+        - $ref: "#/components/parameters/OrganizationIDPath"
+        - $ref: "#/components/parameters/DeliveryIDPath"
+        - $ref: "#/components/parameters/IdempotencyKeyHeader"
+      responses:
+        "200":
+          description: Idempotent replay of a previously created retry generation within 72 hours.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+            Location:
+              $ref: "#/components/headers/Location"
+            HookFlow-Idempotent-Replay:
+              $ref: "#/components/headers/IdempotentReplay"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RetryDeliveryResponse"
+        "201":
+          description: New delivery retry generation created and queued.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+            Location:
+              $ref: "#/components/headers/Location"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RetryDeliveryResponse"
+        "400":
+          description: Missing or invalid `Idempotency-Key` (`missing_idempotency_key`, `invalid_idempotency_key`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Insufficient scope (`insufficient_scope`), inactive organization (`organization_suspended`, `organization_archived`), or CSRF validation failure.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "409":
+          description: |
+            Retry conflict (`idempotency_key_conflict`, `endpoint_ineligible`,
+            `delivery_not_retryable`, `delivery_leased`, `event_expired`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "500":
           $ref: "#/components/responses/InternalError"
 
@@ -905,6 +1351,10 @@ paths:
         Foreign-tenant and nonexistent delivery IDs uniformly report
         `error_code: "not_found"`.
 
+        **Authentication:** Bearer API key only. Human cookie sessions are
+        rejected with `403 api_key_required`; browser/session clients must use
+        `POST /v1/organizations/{organization_id}/deliveries/retry`.
+
         Requires `Idempotency-Key` (72-hour window) and `deliveries:retry`
         scope. Replays within 72 hours with an identical ordered ID list return
         the exact stored outcome with `HookFlow-Idempotent-Replay: true`.
@@ -912,7 +1362,6 @@ paths:
         - Deliveries
       security:
         - BearerAuth: []
-        - CookieAuth: []
       x-required-scopes:
         - deliveries:retry
       parameters:
@@ -945,7 +1394,7 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
-          description: Insufficient scope (`insufficient_scope`) or inactive organization (`organization_suspended`, `organization_archived`).
+          description: Insufficient scope (`insufficient_scope`), inactive organization (`organization_suspended`, `organization_archived`), or human session cookie presented on a Bearer-only route (`api_key_required`).
           content:
             application/problem+json:
               schema:
@@ -960,6 +1409,85 @@ paths:
                 $ref: "#/components/schemas/ProblemDetails"
         "413":
           $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/organizations/{organization_id}/deliveries/retry:
+    post:
+      operationId: bulkRetryOrganizationDeliveries
+      summary: Retry a bounded batch of failed organization deliveries
+      description: |
+        Organization-scoped bulk retry bound strictly to `{organization_id}`.
+        Retries 1 to 100 explicit canonical `delivery_ids` in a single atomic
+        database transaction using deterministic lock ordering (`organization ->
+        sorted endpoints -> sorted source deliveries`). Preserves original
+        request ordering and reports per-item `retried` / `failed` outcomes.
+        Foreign-tenant and nonexistent delivery IDs uniformly report
+        `error_code: "not_found"`.
+
+        Requires `Idempotency-Key` (72-hour window) and `deliveries:retry`
+        scope. Supports human cookie sessions (with CSRF Origin validation and
+        live in-transaction membership/role/org-status checks) and Bearer API
+        keys belonging to `{organization_id}`.
+      tags:
+        - Deliveries
+      security:
+        - BearerAuth: []
+        - CookieAuth: []
+      x-required-scopes:
+        - deliveries:retry
+      parameters:
+        - $ref: "#/components/parameters/OrganizationIDPath"
+        - $ref: "#/components/parameters/IdempotencyKeyHeader"
+      requestBody:
+        required: true
+        description: Explicit list of 1 to 100 unique canonical delivery UUIDs.
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BulkRetryDeliveriesRequest"
+      responses:
+        "200":
+          description: Bulk retry completed (or idempotently replayed within 72 hours) with per-item outcomes.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+            HookFlow-Idempotent-Replay:
+              $ref: "#/components/headers/IdempotentReplay"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BulkRetryDeliveriesResponse"
+        "400":
+          description: Invalid `Idempotency-Key`, duplicate JSON key, unknown field, empty/over-limit/duplicate/malformed `delivery_ids`.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Insufficient scope (`insufficient_scope`), inactive organization (`organization_suspended`, `organization_archived`), or CSRF validation failure.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "409":
+          description: Idempotency key reused with a different `delivery_ids` payload (`idempotency_key_conflict`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "500":
           $ref: "#/components/responses/InternalError"
 

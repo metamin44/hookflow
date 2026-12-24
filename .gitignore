@@ -34,3 +34,7 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# Frontend workspace (web/)
+web/node_modules/
+web/dist/

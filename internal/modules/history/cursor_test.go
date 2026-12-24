@@ -1,6 +1,9 @@
 package history
 
 import (
+	"bytes"
+	"encoding/base64"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -77,6 +80,109 @@ func TestCursorRejectsTamperingAndForeignKeys(t *testing.T) {
 	if _, err := other.Decode(value); err == nil {
 		t.Fatal("cursor signed for another credential was accepted")
 	}
+}
+
+func TestCursorRejectsNonCanonicalBase64Encodings(t *testing.T) {
+	codec := testCodec(t, "whf_test_token")
+	value, err := codec.Encode(Cursor{
+		Kind:           CursorOrgEvents,
+		OrganizationID: "0190f5b0-0000-7000-8000-000000000001",
+		Filters:        EventFilter{Type: "order.created"}.Fingerprint(),
+		Time:           time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC),
+		ID:             "0190f5b0-0000-7000-8000-000000000002",
+	})
+	if err != nil {
+		t.Fatalf("Encode() = %v", err)
+	}
+	parts := strings.Split(value, ".")
+	if len(parts) != 2 {
+		t.Fatalf("unexpected cursor format: %q", value)
+	}
+	payloadSeg, sigSeg := parts[0], parts[1]
+
+	// 1. Signature (32 bytes -> 43 raw base64url chars, 2 trailing pad bits):
+	//    Mutating the final character to a value that decodes to the exact same
+	//    32 signature bytes (non-zero trailing pad bits) must still be rejected.
+	canonicalSigBytes, err := base64.RawURLEncoding.DecodeString(sigSeg)
+	if err != nil {
+		t.Fatalf("decode canonical signature: %v", err)
+	}
+	sigAlt := findSameBytesLastCharMutation(t, sigSeg, canonicalSigBytes)
+	if _, err := codec.Decode(payloadSeg + "." + sigAlt); !errors.Is(err, ErrInvalidCursor) {
+		t.Fatalf("non-canonical signature encoding was accepted: err=%v", err)
+	}
+
+	// 2. Payload with non-multiple-of-3 byte length (non-zero trailing pad bits):
+	//    Find a valid cursor whose JSON payload length % 3 != 0, mutate the last
+	//    character so permissive decoding yields identical bytes, and verify rejection.
+	var nonAlignedCursor string
+	for _, suffix := range []string{"", "a", "ab"} {
+		candidate, encErr := codec.Encode(Cursor{
+			Kind:           CursorOrgEvents,
+			OrganizationID: "0190f5b0-0000-7000-8000-000000000001",
+			Filters:        EventFilter{Type: "order.created" + suffix}.Fingerprint(),
+			Time:           time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC),
+			ID:             "0190f5b0-0000-7000-8000-000000000002",
+		})
+		if encErr != nil {
+			t.Fatalf("Encode(%q) = %v", suffix, encErr)
+		}
+		p := strings.SplitN(candidate, ".", 2)[0]
+		raw, decErr := base64.RawURLEncoding.DecodeString(p)
+		if decErr != nil {
+			t.Fatalf("decode payload: %v", decErr)
+		}
+		if len(raw)%3 != 0 {
+			nonAlignedCursor = candidate
+			break
+		}
+	}
+	if nonAlignedCursor == "" {
+		t.Fatal("failed to construct cursor with non-3-byte-aligned payload")
+	}
+	naParts := strings.Split(nonAlignedCursor, ".")
+	canonicalPayloadBytes, err := base64.RawURLEncoding.DecodeString(naParts[0])
+	if err != nil {
+		t.Fatalf("decode non-aligned payload: %v", err)
+	}
+	payloadAlt := findSameBytesLastCharMutation(t, naParts[0], canonicalPayloadBytes)
+	if _, err := codec.Decode(payloadAlt + "." + naParts[1]); !errors.Is(err, ErrInvalidCursor) {
+		t.Fatalf("non-canonical payload encoding was accepted: err=%v", err)
+	}
+
+	// 3. Embedded line breaks (\r, \n) and explicit '=' padding must be rejected on both segments.
+	for _, tc := range []struct {
+		name   string
+		cursor string
+	}{
+		{"newline in payload", payloadSeg[:4] + "\n" + payloadSeg[4:] + "." + sigSeg},
+		{"crlf in signature", payloadSeg + "." + sigSeg[:4] + "\r\n" + sigSeg[4:]},
+		{"padded payload", payloadSeg + "=." + sigSeg},
+		{"padded signature", payloadSeg + "." + sigSeg + "="},
+	} {
+		if _, err := codec.Decode(tc.cursor); !errors.Is(err, ErrInvalidCursor) {
+			t.Fatalf("%s cursor was accepted: err=%v", tc.name, err)
+		}
+	}
+}
+
+func findSameBytesLastCharMutation(t *testing.T, segment string, wantBytes []byte) string {
+	t.Helper()
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	prefix := segment[:len(segment)-1]
+	last := segment[len(segment)-1]
+	for i := 0; i < len(alphabet); i++ {
+		if alphabet[i] == last {
+			continue
+		}
+		mutated := prefix + string(alphabet[i])
+		decoded, err := base64.RawURLEncoding.DecodeString(mutated)
+		if err == nil && bytes.Equal(decoded, wantBytes) {
+			return mutated
+		}
+	}
+	t.Fatalf("no same-bytes last-character mutation found for segment len=%d", len(segment))
+	return ""
 }
 
 func TestCursorStringValueRoundTrip(t *testing.T) {

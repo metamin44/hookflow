@@ -24,7 +24,7 @@ See [sdk/go/README.md](sdk/go/README.md) for client initialization and webhook v
 
 ## Prerequisites
 
-- Go **1.27.4**
+- Go **1.27.5**
 - Docker with Compose v2
 - A local PostgreSQL 18 and RabbitMQ 4.4.1 environment (RabbitMQ 4.3.8 is the compatibility floor)
 
@@ -164,7 +164,7 @@ go run ./cmd/migrate up
 go test -tags=integration ./... -count=1 -p 1
 ```
 
-`go mod tidy -diff` is verified for Go 1.27.4 and does not modify `go.mod` or `go.sum`. Integration packages must run serially because they require an isolated database. On Linux with CGO and GCC available:
+`go mod tidy -diff` is verified for Go 1.27.5 and does not modify `go.mod` or `go.sum`. Integration packages must run serially because they require an isolated database. On Linux with CGO and GCC available:
 
 ```bash
 CGO_ENABLED=1 go test -race ./... -count=1

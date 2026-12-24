@@ -21,6 +21,8 @@ var ErrInvalidCursor = errors.New("invalid history cursor")
 
 const cursorVersion = 1
 
+var strictRawURLEncoding = base64.RawURLEncoding.Strict()
+
 // Cursor kinds. A cursor is only accepted by the route that issued it.
 const (
 	CursorEvents                    = "events"
@@ -94,12 +96,12 @@ func (c *Codec) Decode(value string) (Cursor, error) {
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
 		return Cursor{}, ErrInvalidCursor
 	}
-	payload, err := base64.RawURLEncoding.DecodeString(parts[0])
-	if err != nil {
+	payload, err := strictRawURLEncoding.DecodeString(parts[0])
+	if err != nil || base64.RawURLEncoding.EncodeToString(payload) != parts[0] {
 		return Cursor{}, ErrInvalidCursor
 	}
-	signature, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil || len(signature) != sha256.Size {
+	signature, err := strictRawURLEncoding.DecodeString(parts[1])
+	if err != nil || len(signature) != sha256.Size || base64.RawURLEncoding.EncodeToString(signature) != parts[1] {
 		return Cursor{}, ErrInvalidCursor
 	}
 	mac := hmac.New(sha256.New, c.key)

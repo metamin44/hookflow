@@ -247,8 +247,21 @@ func TestPhase16EInvitationsAndConcurrentLastOwnerProtectionIntegration(t *testi
 	if rDel, _ := doCookieReq(t, f, http.MethodDelete, f.orgPath()+"/members/"+joinerMemID, actingCookie, ""); rDel.StatusCode != http.StatusNoContent {
 		t.Fatalf("delete member status = %d, want 204", rDel.StatusCode)
 	}
-	if rAfter, _ := doCookieReq(t, f, http.MethodGet, "/v1/deliveries", joinerCookieRotated, ""); rAfter.StatusCode != http.StatusForbidden {
-		t.Fatalf("removed member GET /v1/deliveries status = %d, want 403 no_active_organization", rAfter.StatusCode)
+	if rMeAfter, bMeAfter := doCookieReq(t, f, http.MethodGet, "/v1/auth/me", joinerCookieRotated, ""); rMeAfter.StatusCode != http.StatusOK {
+		t.Fatalf("removed member GET /v1/auth/me = (%d, %s), want 200", rMeAfter.StatusCode, bMeAfter)
+	} else {
+		var meAfter struct {
+			ActiveOrganizationID *string `json:"active_organization_id"`
+		}
+		if err := json.Unmarshal(bMeAfter, &meAfter); err != nil {
+			t.Fatalf("decode removed member /v1/auth/me: %v", err)
+		}
+		if meAfter.ActiveOrganizationID != nil {
+			t.Fatalf("removed member active_organization_id = %q, want nil", *meAfter.ActiveOrganizationID)
+		}
+	}
+	if rAfter, _ := doCookieReq(t, f, http.MethodGet, f.orgPath()+"/deliveries", joinerCookieRotated, ""); rAfter.StatusCode != http.StatusNotFound {
+		t.Fatalf("removed member GET %s/deliveries status = %d, want 404", f.orgPath(), rAfter.StatusCode)
 	}
 
 	// Expired invitation returns 410 invitation_expired.
